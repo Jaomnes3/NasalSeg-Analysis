@@ -1,21 +1,22 @@
-# %%
-# """
-# 03_dual_factor_cycle_simulator.py  (UNIFIED OPTION A vs. OPTION D EDITION)
-# Full-Cohort Dual-Factor Nasal Airway Simulator (All 73 Subjects + Standard Model)
-# ---------------------------------------------------------------------------------
-# Compares two spatial feature-extraction bases on the exact same 0.75 mm SDF grid:
-#   - Option A: 3 Domain-Specific Anatomical Priors (Turbinate, Ant. Valve, Olf. Roof)
-#   - Option D: K=4 Unsupervised Mirror-Pooled Landmark NMF Modes (Zero Anatomy Rules)
+# %% [markdown]
+# # """
+# # 03_dual_factor_cycle_simulator.py  (UNIFIED OPTION A vs. OPTION D EDITION)
+# # Full-Cohort Dual-Factor Nasal Airway Simulator (All 73 Subjects + Standard Model)
+#  ---------------------------------------------------------------------------------
+#  Compares two spatial feature-extraction bases on the exact same 0.75 mm SDF grid:
+#    - Option A: 3 Domain-Specific Anatomical Priors (Turbinate, Ant. Valve, Olf. Roof)
+#    - Option D: K=4 Unsupervised Mirror-Pooled Landmark NMF Modes (Zero Anatomy Rules)
 #
-# Outputs (in master_pipeline_v1/optimization_ready/dual_factor_simulator/):
-#   - nmf_basis_characterization.csv               (Learned NMF spatial footprints)
-#   - ablation_optionA_vs_optionD_scorecard.csv    (Paired Wilcoxon Tier-2 vs. A vs. D)
-#   - cohort_optionA_vs_optionD_parameters.csv     (Per-subject fitted params & 4-pillar metrics)
-#   - fig_optionA_vs_optionD_ablation.png          (4-Panel Publication Ablation Figure)
-#   - interactive_dual_factor_cycle_simulator.html (Single 74-Model Opt A vs. Opt D 3D Viewer)
-#   - full_res_cfd_exports/                        (0.5 mm watertight .vtk/.stl CFD exporter)
-# """
-
+#  Outputs (in master_pipeline_v1/optimization_ready/dual_factor_simulator/):
+#    - nmf_basis_characterization.csv               (Learned NMF spatial footprints)
+#    - ablation_optionA_vs_optionD_scorecard.csv    (Paired Wilcoxon Tier-2 vs. A vs. D)
+#    - cohort_optionA_vs_optionD_parameters.csv     (Per-subject fitted params & 4-pillar metrics)
+#    - fig_optionA_vs_optionD_ablation.png          (4-Panel Publication Ablation Figure)
+#    - interactive_dual_factor_cycle_simulator.html (Single 74-Model Opt A vs. Opt D 3D Viewer)
+#    - full_res_cfd_exports/                        (0.5 mm watertight .vtk/.stl CFD exporter)
+#  """
+#
+# %%
 import os
 import gc
 import glob
@@ -36,6 +37,7 @@ from skimage import measure as sk_measure
 from sklearn.decomposition import NMF
 import shapeworks as sw
 
+# %%
 # +
 # =========================================================================
 # 1. CONFIGURATION
@@ -83,19 +85,23 @@ RAW_MC_STEP_SIZE          = 3
 # Option D (Unsupervised Landmark NMF) configuration
 NMF_K                = 4       # Number of data-driven spatial modes learned across 146 cavities
 
-# Physics-informed cycle-delta fitting weights (shared across Option A & Option D)
+# Balanced Morphology + Log-Damped Physics Objective Weights (shared by Option A & Option D)
 SEED_LAM_FP          = 0.25
-W_DR                 = 1.60    # Cycle log-resistance amplification error
-W_DS                 = 2.00    # Cycle bilateral airflow-split shift error
-W_DV                 = 2.20    # Cycle volume-loss fraction error
-W_F1_RESP            = 0.85    # Option A Stage-A respiratory spatial F1 reward
-W_F1_ROOF            = 0.65    # Option A Stage-B roof spatial F1 reward
-W_F1_NMF             = 0.85    # Option D organ-agnostic spatial F1 reward
-W_OVER               = 1.40    # Guard against open-airway over-erosion
-W_L2                 = 0.006   # Gentle minimal-erosion tie-breaker
+HUBER_HYD_SCALE      = 0.25    # Smooth log-damping scale for extreme single-slice hydraulic spikes
+W_DR                 = 0.90    # Cycle log-resistance amplification guard
+W_DS                 = 1.00    # Cycle bilateral airflow-split shift guard
+W_DV                 = 2.40    # Cycle volume-loss fraction fidelity
+W_F1_RESP            = 1.55    # Option A Stage-A respiratory spatial F1
+W_F1_ROOF            = 1.05    # Option A Stage-B roof spatial F1
+W_F1_NMF             = 1.60    # Option D global occlusion F1
+W_F1_MODE            = 0.95    # Per-mode sqrt(V_occ)-weighted F1 (prevents dominant modes swamping minor notches)
+W_OVER               = 2.20    # Strict guard against open-airway over-erosion (>1.5 mm from occlusion halo)
+W_L2                 = 0.004   # Gentle minimal-erosion tie-breaker
 
-REUSE_V3_OPTION_A    = True    # True = reuse validated Option A fits & browser SDFs from _subject_cache_v3
-FORCE_REBUILD_CACHE  = False   # Set True only to rebuild _subject_cache_v4 from scratch
+REUSE_V3_OPTION_A    = False   # Fit both Option A & Option D under the identical upgraded automated objective
+FORCE_REBUILD_CACHE  = False   # Leave False when using REFIT_PARAMS_ONLY below
+REFIT_PARAMS_ONLY    = True    # True: preserves 0.85 mm web SDFs, Exact Neutral TPS & raw meshes; only refits fit_a & fit_d
+
 CFD_EXPORT_SP_MM     = 0.50
 EXPORT_DEMO_CFD_STLS = False   # Set True to export demo 0.5 mm CFD STLs on run
 
@@ -110,6 +116,7 @@ EXCLUDE_SET = {
 }
 
 
+# %%
 # +
 # =========================================================================
 # 2. GEOMETRY, SCANLINE VOXELIZER, HYDRAULICS & GZIP ENCODING HELPERS
@@ -326,6 +333,7 @@ def write_vtk_and_stl(dom_vf_dict, out_vtk, out_stl=None):
         sw.Mesh(out_vtk).write(out_stl)
 
 
+# %%
 # +
 # =========================================================================
 # 3. 30-MODE SSM + OPTION A (ANAT PRIORS) & OPTION D (UNSUPERVISED NMF)
@@ -563,15 +571,21 @@ def project_landmark_weights_to_3d_grid(lm_pts, w_tuple, org_xyz, sp_mm, shape_z
     ]
 
 
-# +
+# %%
+# %%
 # =========================================================================
-# 4. PHYSICS-INFORMED 0.75 MM FITTERS (OPTION A & OPTION D)
+# 4. AUTOMATED MORPHOLOGY + PHYSICS-GUARDED 0.75 MM FITTERS (OPT A & OPT D)
 # =========================================================================
 S_GRID_1D = np.linspace(0.0, 3.0, 61)
 
 
+def _damped_hyd_err(err, scale=HUBER_HYD_SCALE):
+    """Linear near zero (strict CFD guard), logarithmically damped for extreme single-slice outliers."""
+    return float(scale * np.log1p(abs(float(err)) / scale))
+
+
 def prepare_shared_side_pkg(sdf_f, raw_g, rep_g, sp_mm):
-    """Shared 0.75 mm hydraulic & occlusion ground-truth targets for both Option A and Option D."""
+    """Shared 0.75 mm hydraulic, strict evaluation, and boundary-tolerant optimization targets."""
     vox_mm3 = float(sp_mm ** 3)
     air0 = (sdf_f > 0.0)
     _, ys_r, _ = np.where(rep_g)
@@ -581,8 +595,11 @@ def prepare_shared_side_pkg(sdf_f, raw_g, rep_g, sp_mm):
 
     occ_exact = rep_g & (~raw_g)
     occ_exact[:, y_cho:, :] = False
-    occ_target = (occ_exact | (ndimage.binary_dilation(occ_exact, iterations=1) & (~raw_g))) & air0
-    open_raw   = air0 & raw_g
+    occ_target  = (occ_exact | (ndimage.binary_dilation(occ_exact, iterations=1) & (~raw_g))) & air0
+    open_raw    = air0 & raw_g
+    # 1.5 mm (2-voxel) structural-offset dead-zone around true occlusions (matches ~1 mm 30-mode SSM RMS)
+    occ_halo    = ndimage.binary_dilation(occ_exact, iterations=2)
+    strict_open = open_raw & (~occ_halo)
 
     dh_raw, r_raw = coronal_hyd_vec(raw_g, sp_mm, y_st)
     _,      r_rep = coronal_hyd_vec(rep_g, sp_mm, y_st)
@@ -593,8 +610,13 @@ def prepare_shared_side_pkg(sdf_f, raw_g, rep_g, sp_mm):
     v_t2  = float(np.sum(air0))  * vox_mm3 / 1000.0
     return {
         "sdf": sdf_f, "air0": air0, "raw": raw_g, "occ_exact": occ_exact,
-        "occ_target": occ_target, "open_raw": open_raw,
-        "n_occ": int(np.sum(occ_target)), "n_open": max(int(np.sum(open_raw)), 1),
+        "occ_target": occ_target, "open_raw": open_raw, "strict_open": strict_open,
+        "idx_occ": np.flatnonzero(occ_target),
+        "idx_open": np.flatnonzero(open_raw),
+        "idx_strict_open": np.flatnonzero(strict_open),
+        "n_occ": int(np.sum(occ_target)),
+        "n_open": max(int(np.sum(open_raw)), 1),
+        "n_strict_open": max(int(np.sum(strict_open)), 1),
         "occ_mm3": float(np.sum(occ_exact)) * vox_mm3, "vox_mm3": vox_mm3, "sp_mm": sp_mm, "y_st": y_st,
         "dh_raw": dh_raw, "r_raw": r_raw, "r_rep": r_rep, "dh_t2": dh_t2, "r_t2": r_t2,
         "vol_raw_cm3": v_raw, "vol_rep_cm3": v_rep, "vol_t2_cm3": v_t2,
@@ -605,6 +627,7 @@ def prepare_shared_side_pkg(sdf_f, raw_g, rep_g, sp_mm):
 
 
 def eval_side_basis_sdf(sd, w_list, amp_vec):
+    """Evaluates smoothed 0.75 mm SDF; returns strict (tp, fp) matching summarize_4pillar_metrics."""
     if sum(amp_vec) <= 0.04:
         return sd["air0"], sd["dh_t2"], sd["r_t2"], sd["vol_t2_cm3"], 0, 0
     eff = sd["sdf"].copy()
@@ -614,11 +637,14 @@ def eval_side_basis_sdf(sd, w_list, amp_vec):
     air = smooth_sdf_6nbr(eff) > 0.0
     dh, r_val = coronal_hyd_vec(air, sd["sp_mm"], sd["y_st"])
     vol_cm3 = float(np.sum(air)) * sd["vox_mm3"] / 1000.0
-    er = sd["air0"] & (~air)
-    return air, dh, r_val, vol_cm3, int(np.sum(er & sd["occ_target"])), int(np.sum(er & sd["open_raw"]))
+    air_f = air.ravel()
+    tp = int(np.count_nonzero(~air_f[sd["idx_occ"]]))
+    fp = int(np.count_nonzero(~air_f[sd["idx_open"]]))
+    return air, dh, r_val, vol_cm3, tp, fp
 
 
 def summarize_4pillar_metrics(sr, sl, mr, ml):
+    """Unchanged strict 4-pillar validation metrics against actual Raw CT."""
     ar_m, dhr, rr_t3, vr_t3, tpr, fpr = mr
     al_m, dhl, rl_t3, vl_t3, tpl, fpl = ml
     n_occ, n_op = sr["n_occ"] + sl["n_occ"], sr["n_open"] + sl["n_open"]
@@ -642,8 +668,38 @@ def summarize_4pillar_metrics(sr, sl, mr, ml):
     }
 
 
+def _build_mode_f1_index(sr, sl, w_r_list, w_l_list, min_occ_mm3=20.0):
+    """Pre-indexes per-mode occlusion & strict-open voxels for fast sqrt(V_occ)-weighted mode F1."""
+    active_modes = []
+    for k in range(len(w_r_list)):
+        sup_r = (w_r_list[k] >= 0.25)
+        sup_l = (w_l_list[k] >= 0.25)
+        ior = np.flatnonzero(sr["occ_target"] & sup_r)
+        iol = np.flatnonzero(sl["occ_target"] & sup_l)
+        n_k = len(ior) + len(iol)
+        if n_k * sr["vox_mm3"] >= min_occ_mm3:
+            active_modes.append((
+                ior, np.flatnonzero(sr["strict_open"] & sup_r),
+                iol, np.flatnonzero(sl["strict_open"] & sup_l),
+                n_k, float(np.sqrt(n_k)),
+            ))
+    wt_sum = sum(m[5] for m in active_modes)
+    return active_modes, wt_sum
+
+
+def _eval_mode_f1(ar_f, al_f, active_modes, wt_sum):
+    if wt_sum <= 1e-9:
+        return 0.0
+    acc = 0.0
+    for ior, ipr, iol, ipl, n_k, w_k in active_modes:
+        tp_k = int(np.count_nonzero(~ar_f[ior])) + int(np.count_nonzero(~al_f[iol]))
+        fp_k = int(np.count_nonzero(~ar_f[ipr])) + int(np.count_nonzero(~al_f[ipl]))
+        acc += w_k * (2.0 * tp_k / max(n_k + tp_k + fp_k, 1))
+    return float(acc / wt_sum)
+
+
 def fit_optionA_two_stage(sr, sl, wA_r, wA_l, psi_02):
-    """Option A Two-Stage Fitter (used automatically when _subject_cache_v3 is absent or disabled)."""
+    """Option A Two-Stage Fitter using the exact same boundary-tolerant & log-damped objective."""
     dS_true = split_rl(sr["r_raw"], sl["r_raw"]) - split_rl(sr["r_rep"], sl["r_rep"])
 
     def _part(sd, w_t):
@@ -654,29 +710,32 @@ def fit_optionA_two_stage(sr, sl, wA_r, wA_l, psi_02):
         w_m = {"turb": wt, "valve": wv, "roof": wr}
         us = {}
         for zn in ("turb", "valve", "roof"):
-            oz, op, wf = sd["occ_target"] & z_m[zn], sd["open_raw"] & z_m[zn], w_m[zn]
+            oz, op, wf = sd["occ_target"] & z_m[zn], sd["strict_open"] & z_m[zn], w_m[zn]
             tpc = np.searchsorted(np.sort(sd["sdf"][oz] / np.maximum(wf[oz], 1e-4)), S_GRID_1D, side="right") if np.any(oz) else np.zeros(len(S_GRID_1D))
             fpc = np.searchsorted(np.sort(sd["sdf"][op] / np.maximum(wf[op], 1e-4)), S_GRID_1D, side="right") if np.any(op) else np.zeros(len(S_GRID_1D))
             us[zn] = (tpc - SEED_LAM_FP * fpc) * sd["vox_mm3"] - 4.0 * (S_GRID_1D ** 2)
         return {
-            "occ_resp": sd["occ_target"] & (~is_rf), "occ_roof": sd["occ_target"] & is_rf,
-            "open_resp": sd["open_raw"] & (~is_rf),  "open_roof": sd["open_raw"] & is_rf,
+            "ior": np.flatnonzero(sd["occ_target"] & (~is_rf)), "ipr": np.flatnonzero(sd["strict_open"] & (~is_rf)),
+            "iof": np.flatnonzero(sd["occ_target"] & is_rf),    "ipf": np.flatnonzero(sd["strict_open"] & is_rf),
             "n_occ_resp": int(np.sum(sd["occ_target"] & (~is_rf))), "n_occ_roof": int(np.sum(sd["occ_target"] & is_rf)),
-            "n_open_resp": max(int(np.sum(sd["open_raw"] & (~is_rf))), 1),
+            "n_open_resp": max(int(np.sum(sd["strict_open"] & (~is_rf))), 1),
             "dV_resp_true": min(0.45, v_rs / max(sd["vol_rep_cm3"], 1e-6)), "u_seed": us,
         }
 
     pr_p, pl_p = _part(sr, wA_r), _part(sl, wA_l)
+    act_modes_all, wt_sum_all = _build_mode_f1_index(sr, sl, wA_r, wA_l)
+    act_modes_rs,  wt_sum_rs  = _build_mode_f1_index(sr, sl, wA_r[:2], wA_l[:2])
 
     def _loss_a(pr, pl, stage="full"):
         mr = eval_side_basis_sdf(sr, wA_r, pr)
         ml = eval_side_basis_sdf(sl, wA_l, pl)
-        ar, _, rr, vr, tpr, fpr = mr; al, _, rl, vl, tpl, fpl = ml
-        err_r, err_l = sr["air0"] & (~ar), sl["air0"] & (~al)
-        tpr_rs, fpr_rs = int(np.sum(err_r & pr_p["occ_resp"])), int(np.sum(err_r & pr_p["open_resp"]))
-        tpl_rs, fpl_rs = int(np.sum(err_l & pl_p["occ_resp"])), int(np.sum(err_l & pl_p["open_resp"]))
-        tpr_rf, fpr_rf = int(np.sum(err_r & pr_p["occ_roof"])), int(np.sum(err_r & pr_p["open_roof"]))
-        tpl_rf, fpl_rf = int(np.sum(err_l & pl_p["occ_roof"])), int(np.sum(err_l & pl_p["open_roof"]))
+        ar, _, rr, vr, _, _ = mr; al, _, rl, vl, _, _ = ml
+        ar_f, al_f = ar.ravel(), al.ravel()
+        tpr_rs = int(np.count_nonzero(~ar_f[pr_p["ior"]])); fpr_rs = int(np.count_nonzero(~ar_f[pr_p["ipr"]]))
+        tpl_rs = int(np.count_nonzero(~al_f[pl_p["ior"]])); fpl_rs = int(np.count_nonzero(~al_f[pl_p["ipr"]]))
+        tpr_rf = int(np.count_nonzero(~ar_f[pr_p["iof"]])); fpr_rf = int(np.count_nonzero(~ar_f[pr_p["ipf"]]))
+        tpl_rf = int(np.count_nonzero(~al_f[pl_p["iof"]])); fpl_rf = int(np.count_nonzero(~al_f[pl_p["ipf"]]))
+        fp_st  = int(np.count_nonzero(~ar_f[sr["idx_strict_open"]])) + int(np.count_nonzero(~al_f[sl["idx_strict_open"]]))
 
         dR_r = max(0.0, float(np.log(max(rr, 1e-9) / max(sr["r_t2"], 1e-9))))
         dR_l = max(0.0, float(np.log(max(rl, 1e-9) / max(sl["r_t2"], 1e-9))))
@@ -687,22 +746,23 @@ def fit_optionA_two_stage(sr, sl, wA_r, wA_l, psi_02):
         f1_rs = float(2.0 * (tpr_rs + tpl_rs) / max(n_rs + tpr_rs + tpl_rs + fpr_rs + fpl_rs, 1)) if n_rs > 0 else 0.0
         f1_rf = float(2.0 * (tpr_rf + tpl_rf) / max(n_rf + tpr_rf + tpl_rf + fpr_rf + fpl_rf, 1)) if n_rf > 0 else 0.0
         over_rs  = float((fpr_rs + fpl_rs) / max(pr_p["n_open_resp"] + pl_p["n_open_resp"], 1))
-        over_all = float((fpr + fpl) / max(sr["n_open"] + sl["n_open"], 1))
+        over_all = float(fp_st / max(sr["n_strict_open"] + sl["n_strict_open"], 1))
+        hyd_pen = (W_DR * 0.5 * (_damped_hyd_err(dR_r - sr["dR_true"]) + _damped_hyd_err(dR_l - sl["dR_true"]))
+                   + W_DS * _damped_hyd_err(dS_s - dS_true))
         if stage == "resp":
-            loss = (W_DR * 0.5 * (abs(dR_r - sr["dR_true"]) + abs(dR_l - sl["dR_true"]))
-                    + W_DS * abs(dS_s - dS_true)
-                    + W_DV * 0.5 * (abs(dV_r - pr_p["dV_resp_true"]) + abs(dV_l - pl_p["dV_resp_true"]))
-                    - W_F1_RESP * f1_rs + W_OVER * over_rs + W_L2 * float(pr[0]**2 + pr[1]**2 + pl[0]**2 + pl[1]**2))
+            f1_m = _eval_mode_f1(ar_f, al_f, act_modes_rs, wt_sum_rs)
+            loss = (hyd_pen + W_DV * 0.5 * (abs(dV_r - pr_p["dV_resp_true"]) + abs(dV_l - pl_p["dV_resp_true"]))
+                    - W_F1_RESP * f1_rs - W_F1_MODE * f1_m + W_OVER * over_rs
+                    + W_L2 * float(pr[0]**2 + pr[1]**2 + pl[0]**2 + pl[1]**2))
         else:
-            loss = (W_DR * 0.5 * (abs(dR_r - sr["dR_true"]) + abs(dR_l - sl["dR_true"]))
-                    + W_DS * abs(dS_s - dS_true)
-                    + W_DV * 0.5 * (abs(dV_r - sr["dV_true"]) + abs(dV_l - sl["dV_true"]))
-                    - W_F1_RESP * f1_rs - W_F1_ROOF * f1_rf + W_OVER * over_all
+            f1_m = _eval_mode_f1(ar_f, al_f, act_modes_all, wt_sum_all)
+            loss = (hyd_pen + W_DV * 0.5 * (abs(dV_r - sr["dV_true"]) + abs(dV_l - sl["dV_true"]))
+                    - W_F1_RESP * f1_rs - W_F1_ROOF * f1_rf - W_F1_MODE * f1_m + W_OVER * over_all
                     + W_L2 * float(sum(x*x for x in pr) + sum(x*x for x in pl)))
         return loss, mr, ml
 
     loss_0 = _loss_a((0, 0, 0), (0, 0, 0), "full")[0]
-    th_grid, a_c = np.arange(0, 185, 15, dtype=np.float64), np.linspace(0.0, 2.6, 53)
+    th_grid, a_c = np.arange(0, 185, 15, dtype=np.float64), np.linspace(0.0, 2.8, 57)
     best_th_g, best_a_g, best_ug = 90.0, [0.0, 0.0, 0.0], -1e12
     for th in th_grid:
         fr, fl = 0.5 * (1.0 + np.cos(np.radians(th))), 0.5 * (1.0 - np.cos(np.radians(th)))
@@ -721,24 +781,32 @@ def fit_optionA_two_stage(sr, sl, wA_r, wA_l, psi_02):
         fr, fl = 0.5 * (1.0 + np.cos(np.radians(th))), 0.5 * (1.0 - np.cos(np.radians(th)))
         return _loss_a((at * fr, av * fr, 0.0), (at * fl, av * fl, 0.0), "resp")
 
-    seeds = [(90.0, 0.0, 0.0), (0.0, 0.9, 0.3), (90.0, 0.8, 0.3), (180.0, 0.9, 0.3)]
-    for sc in (0.35, 0.65, 1.0):
-        seeds.append((th_psi,    min(2.6, a_psi[0] * sc),    min(2.6, a_psi[1] * sc)))
-        seeds.append((best_th_g, min(2.6, best_a_g[0] * sc), min(2.6, best_a_g[1] * sc)))
+    seeds = [(90.0, 0.0, 0.0), (0.0, 1.0, 0.3), (90.0, 0.9, 0.3), (180.0, 1.0, 0.3)]
+    for sc in (0.40, 0.75, 1.15):
+        seeds.append((th_psi,    min(2.8, a_psi[0] * sc),    min(2.8, a_psi[1] * sc)))
+        seeds.append((best_th_g, min(2.8, best_a_g[0] * sc), min(2.8, best_a_g[1] * sc)))
 
     best_th, best_at, best_av, best_r = 90.0, 0.0, 0.0, _ev_rs(90.0, 0.0, 0.0)
     for ts, ats, avs in seeds[1:]:
         rc = _ev_rs(ts, ats, avs)
         if rc[0] < best_r[0] - 1e-6: best_th, best_at, best_av, best_r = ts, ats, avs, rc
 
+    # Coarse 1D line-search per mode (breaks wall-thickness dead-zones) + local refinement
+    for probe_v in (0.0, 0.40, 0.85, 1.35, 1.95, 2.55):
+        rc = _ev_rs(best_th, probe_v, best_av)
+        if rc[0] < best_r[0] - 1e-6: best_at, best_r = probe_v, rc
+    for probe_v in (0.0, 0.35, 0.75, 1.25, 1.85):
+        rc = _ev_rs(best_th, best_at, probe_v)
+        if rc[0] < best_r[0] - 1e-6: best_av, best_r = probe_v, rc
+
     for step_seq in ((0.35, 0.15), (0.10, 0.05)):
         for stp in step_seq:
             for ax in (0, 1):
-                for _ in range(6):
+                for _ in range(8):
                     imp = False
                     for sgn in (-1.0, 1.0):
-                        atc = float(np.clip(best_at + (sgn * stp if ax == 0 else 0.0), 0.0, 2.8))
-                        avc = float(np.clip(best_av + (sgn * stp if ax == 1 else 0.0), 0.0, 2.8))
+                        atc = float(np.clip(best_at + (sgn * stp if ax == 0 else 0.0), 0.0, 3.0))
+                        avc = float(np.clip(best_av + (sgn * stp if ax == 1 else 0.0), 0.0, 3.0))
                         rc = _ev_rs(best_th, atc, avc)
                         if rc[0] < best_r[0] - 1e-6: best_at, best_av, best_r, imp = atc, avc, rc, True; break
                     if not imp: break
@@ -756,7 +824,7 @@ def fit_optionA_two_stage(sr, sl, wA_r, wA_l, psi_02):
         return _loss_a((at * fr, av * fr, ar * fr), (at * fl, av * fl, ar * fl), "full")
 
     best_ar, best_f = 0.0, _ev_fl(best_th, best_at, best_av, 0.0)
-    roof_g = np.linspace(0.0, 2.4, 13)
+    roof_g = np.linspace(0.0, 2.6, 14)
     if (best_at + best_av) < 0.08:
         for thc in sorted({0.0, 45.0, 90.0, 135.0, 180.0, th_psi}):
             for arc in roof_g:
@@ -767,12 +835,15 @@ def fit_optionA_two_stage(sr, sl, wA_r, wA_l, psi_02):
             rc = _ev_fl(best_th, best_at, best_av, float(arc))
             if rc[0] < best_f[0] - 1e-6: best_ar, best_f = float(arc), rc
 
-    for stp in (0.10, 0.05):
+    for stp in (0.15, 0.05):
         for ax in (0, 1, 2):
-            for sgn in (-1.0, 1.0):
-                vv = [best_at, best_av, best_ar]; vv[ax] = float(np.clip(vv[ax] + sgn * stp, 0.0, 2.8))
-                rc = _ev_fl(best_th, *vv)
-                if rc[0] < best_f[0] - 1e-6: best_at, best_av, best_ar, best_f = vv[0], vv[1], vv[2], rc
+            for _ in range(4):
+                imp = False
+                for sgn in (-1.0, 1.0):
+                    vv = [best_at, best_av, best_ar]; vv[ax] = float(np.clip(vv[ax] + sgn * stp, 0.0, 3.0))
+                    rc = _ev_fl(best_th, *vv)
+                    if rc[0] < best_f[0] - 1e-6: best_at, best_av, best_ar, best_f, imp = vv[0], vv[1], vv[2], rc, True; break
+                if not imp: break
 
     if (best_at + best_av + best_ar) < 0.05:
         best_th, best_at, best_av, best_ar = 90.0, 0.0, 0.0, 0.0
@@ -785,8 +856,8 @@ def fit_optionA_two_stage(sr, sl, wA_r, wA_l, psi_02):
             for ax in (0, 1, 2):
                 for sgn in (-1.0, 1.0):
                     prc, plc = list(ind_r), list(ind_l)
-                    if si == 0: prc[ax] = float(np.clip(prc[ax] + sgn * stp, 0.0, 2.8))
-                    else:       plc[ax] = float(np.clip(plc[ax] + sgn * stp, 0.0, 2.8))
+                    if si == 0: prc[ax] = float(np.clip(prc[ax] + sgn * stp, 0.0, 3.0))
+                    else:       plc[ax] = float(np.clip(plc[ax] + sgn * stp, 0.0, 3.0))
                     rc = _loss_a(prc, plc, "full")
                     if rc[0] < ind_f[0] - 1e-6: ind_r, ind_l, ind_f = prc, plc, rc
 
@@ -811,28 +882,42 @@ def fit_optionA_two_stage(sr, sl, wA_r, wA_l, psi_02):
 
 
 def fit_optionD_nmf(sr, sl, wD_r, wD_l, w_enc_r, w_enc_l, psi_02):
-    """Organ-agnostic physics-informed fitter for Option D (K unsupervised NMF modes, zero zone rules)."""
+    """
+    Organ-Agnostic Automated Fitter for Option D (K unsupervised NMF modes):
+      - Boundary-tolerant strict_open guard (1.5 mm structural-SSM dead-zone)
+      - Mode-stratified sqrt(V_occ)-weighted F1 (captures both dominant windows & minor roof notches)
+      - Log-damped hydraulic safety + coarse 1D line-search per mode to cross SDF wall thickness
+    """
     K = len(wD_r)
     dS_true = split_rl(sr["r_raw"], sl["r_raw"]) - split_rl(sr["r_rep"], sl["r_rep"])
+    act_modes, wt_sum = _build_mode_f1_index(sr, sl, wD_r, wD_l)
 
     def _loss_d(pr, pl):
         mr = eval_side_basis_sdf(sr, wD_r, pr)
         ml = eval_side_basis_sdf(sl, wD_l, pl)
-        _, _, rr, vr, tpr, fpr = mr
-        _, _, rl, vl, tpl, fpl = ml
+        ar, _, rr, vr, tpr, _ = mr
+        al, _, rl, vl, tpl, _ = ml
+        ar_f, al_f = ar.ravel(), al.ravel()
+        fp_st = int(np.count_nonzero(~ar_f[sr["idx_strict_open"]])) + int(np.count_nonzero(~al_f[sl["idx_strict_open"]]))
+
         dR_r = max(0.0, float(np.log(max(rr, 1e-9) / max(sr["r_t2"], 1e-9))))
         dR_l = max(0.0, float(np.log(max(rl, 1e-9) / max(sl["r_t2"], 1e-9))))
         dV_r = max(0.0, (sr["vol_t2_cm3"] - vr) / max(sr["vol_t2_cm3"], 1e-6))
         dV_l = max(0.0, (sl["vol_t2_cm3"] - vl) / max(sl["vol_t2_cm3"], 1e-6))
         dS_s = split_rl(rr, rl) - split_rl(sr["r_t2"], sl["r_t2"])
-        n_occ = sr["n_occ"] + sl["n_occ"]
-        f1 = float(2.0 * (tpr + tpl) / max(n_occ + tpr + tpl + fpr + fpl, 1)) if n_occ > 0 else 0.0
-        ov = float((fpr + fpl) / max(sr["n_open"] + sl["n_open"], 1))
+
+        n_occ   = sr["n_occ"] + sl["n_occ"]
+        f1_glob = float(2.0 * (tpr + tpl) / max(n_occ + tpr + tpl + fp_st, 1)) if n_occ > 0 else 0.0
+        f1_mode = _eval_mode_f1(ar_f, al_f, act_modes, wt_sum)
+        ov_st   = float(fp_st / max(sr["n_strict_open"] + sl["n_strict_open"], 1))
+
         val = (
-            W_DR * 0.5 * (abs(dR_r - sr["dR_true"]) + abs(dR_l - sl["dR_true"]))
-            + W_DS * abs(dS_s - dS_true)
+            W_DR * 0.5 * (_damped_hyd_err(dR_r - sr["dR_true"]) + _damped_hyd_err(dR_l - sl["dR_true"]))
+            + W_DS * _damped_hyd_err(dS_s - dS_true)
             + W_DV * 0.5 * (abs(dV_r - sr["dV_true"]) + abs(dV_l - sl["dV_true"]))
-            - W_F1_NMF * f1 + W_OVER * ov
+            - W_F1_NMF * f1_glob
+            - W_F1_MODE * f1_mode
+            + W_OVER * ov_st
             + W_L2 * float(sum(x * x for x in pr) + sum(x * x for x in pl))
         )
         return val, mr, ml
@@ -854,9 +939,9 @@ def fit_optionD_nmf(sr, sl, wD_r, wD_l, w_enc_r, w_enc_l, psi_02):
     w_pk = np.maximum(w_enc_r, w_enc_l)
     w_u  = w_pk / max(float(np.max(w_pk)), 1e-6) if float(np.max(w_pk)) > 1e-6 else np.ones(K) / K
 
-    seeds = [(0.0, [0.65] * K), (90.0, [0.55] * K), (180.0, [0.65] * K)]
-    for sc in (0.45, 0.85, 1.35, 1.85):
-        vec_s = [float(np.clip(sc * u, 0.0, 2.8)) for u in w_u]
+    seeds = [(0.0, [0.75] * K), (90.0, [0.60] * K), (180.0, [0.75] * K)]
+    for sc in (0.50, 1.00, 1.60, 2.20):
+        vec_s = [float(np.clip(sc * u, 0.0, 3.0)) for u in w_u]
         seeds.append((th_nmf, vec_s))
         if abs(th_psi - th_nmf) >= 10.0:
             seeds.append((th_psi, vec_s))
@@ -866,25 +951,37 @@ def fit_optionD_nmf(sr, sl, wD_r, wD_l, w_enc_r, w_enc_l, psi_02):
         if rc[0] < best_res[0] - 1e-6:
             best_th, best_amps, best_res = ts, list(avs), rc
 
+    # Round 1: Coarse 1D line-search per mode (jumps across SDF wall-thickness dead-zones) -> full phase sweep
     th_grid = np.arange(0, 185, 15, dtype=np.float64)
-    for step_seq in ((0.40, 0.20), (0.10, 0.05)):
+    line_probes = (0.0, 0.35, 0.75, 1.25, 1.85, 2.45)
+    for _pass in range(2):
+        for k in range(K):
+            for pv in line_probes:
+                ac = list(best_amps); ac[k] = pv
+                rc = _ev_rec(best_th, ac)
+                if rc[0] < best_res[0] - 1e-6:
+                    best_amps, best_res = ac, rc
+        if sum(best_amps) >= 0.08:
+            for thc in th_grid:
+                rc = _ev_rec(float(thc), best_amps)
+                if rc[0] < best_res[0] - 1e-6:
+                    best_th, best_res = float(thc), rc
+
+    # Round 2: Multi-scale coordinate refinement + fine 5-deg phase polish
+    for step_seq in ((0.35, 0.15), (0.10, 0.05)):
         for stp in step_seq:
             for k in range(K):
-                for _ in range(6):
+                for _ in range(8):
                     imp = False
                     for sgn in (-1.0, 1.0):
-                        ac = list(best_amps); ac[k] = float(np.clip(ac[k] + sgn * stp, 0.0, 2.8))
+                        ac = list(best_amps); ac[k] = float(np.clip(ac[k] + sgn * stp, 0.0, 3.0))
                         rc = _ev_rec(best_th, ac)
                         if rc[0] < best_res[0] - 1e-6:
                             best_amps, best_res, imp = ac, rc, True; break
                     if not imp:
                         break
         if sum(best_amps) >= 0.08:
-            for thc in th_grid:
-                rc = _ev_rec(float(thc), best_amps)
-                if rc[0] < best_res[0] - 1e-6:
-                    best_th, best_res = float(thc), rc
-            for dth in (-10.0, -5.0, 5.0, 10.0):
+            for dth in (-15.0, -10.0, -5.0, 5.0, 10.0, 15.0):
                 thc = float(np.clip(best_th + dth, 0.0, 180.0))
                 rc = _ev_rec(thc, best_amps)
                 if rc[0] < best_res[0] - 1e-6:
@@ -894,16 +991,16 @@ def fit_optionD_nmf(sr, sl, wD_r, wD_l, w_enc_r, w_enc_l, psi_02):
         best_th, best_amps = 90.0, list(zeros_k)
         best_res = _ev_rec(90.0, zeros_k)
 
-    # Independent R/L benchmark (2K parameters)
+    # Unconstrained Independent R/L benchmark (2K parameters)
     fr_f, fl_f = 0.5 * (1.0 + np.cos(np.radians(best_th))), 0.5 * (1.0 - np.cos(np.radians(best_th)))
     ind_r, ind_l, ind_res = [a * fr_f for a in best_amps], [a * fl_f for a in best_amps], best_res
-    for stp in (0.25, 0.10):
+    for stp in (0.30, 0.10):
         for si in (0, 1):
             for k in range(K):
                 for sgn in (-1.0, 1.0):
                     prc, plc = list(ind_r), list(ind_l)
-                    if si == 0: prc[k] = float(np.clip(prc[k] + sgn * stp, 0.0, 2.8))
-                    else:       plc[k] = float(np.clip(plc[k] + sgn * stp, 0.0, 2.8))
+                    if si == 0: prc[k] = float(np.clip(prc[k] + sgn * stp, 0.0, 3.0))
+                    else:       plc[k] = float(np.clip(plc[k] + sgn * stp, 0.0, 3.0))
                     rc = _loss_d(prc, plc)
                     if rc[0] < ind_res[0] - 1e-6:
                         ind_r, ind_l, ind_res = prc, plc, rc
@@ -925,7 +1022,6 @@ def fit_optionD_nmf(sr, sl, wD_r, wD_l, w_enc_r, w_enc_l, psi_02):
     }
 
 
-# +
 # %%
 # =========================================================================
 # 5. STREAMING 74-MODEL OPTION A vs. OPTION D ABLATION & 4-PANEL FIGURE
@@ -1041,7 +1137,14 @@ for idx_m, (mid, disp_lbl, z_vec) in enumerate(build_queue, start=1):
         need_sdf = (abs(float(cur_c0["sp"]) - BROWSER_SDF_SP_MM) > 1e-3 or
                     abs(float(cur_c0["clamp"]) - BROWSER_SDF_CLAMP_MM) > 1e-3)
 
-        if need_phx or need_tps or need_sdf:
+        need_phx   = not entry.get("pharynx_split_v2", False)
+        need_tps   = ENABLE_HYBRID_TPS_NEUTRAL and (entry.get("tps_cav_nv") != _tps_cav_nv_sig)
+        cur_c0     = entry["cavities"]["right"]
+        need_sdf   = (abs(float(cur_c0["sp"]) - BROWSER_SDF_SP_MM) > 1e-3 or
+                      abs(float(cur_c0["clamp"]) - BROWSER_SDF_CLAMP_MM) > 1e-3)
+        need_refit = REFIT_PARAMS_ONLY and is_real
+
+        if need_phx or need_tps or need_sdf or need_refit:
             if need_phx:
                 entry["pharynx"] = pack_morphed_pharynx_30mode(z_vec)
                 if is_real and entry.get("raw_meshes") is not None:
@@ -1050,11 +1153,31 @@ for idx_m, (mid, disp_lbl, z_vec) in enumerate(build_queue, start=1):
             if need_tps:
                 entry["tps_cav"]    = pack_morphed_cav_verts_30mode(z_vec)
                 entry["tps_cav_nv"] = _tps_cav_nv_sig
-            if need_sdf:
+            if need_sdf or need_refit:
                 vf_m = std_vf if not is_real else warp_z_to_meshes(z_vec)
-                for d in CAV_DOMS:
-                    c0, c1 = dom_slices[d]
-                    entry["cavities"][d] = build_browser_cavity_pack(vf_m[d][0], vf_m[d][1], z_vec[c0:c1].reshape(-1, 3), d)
+                if need_sdf:
+                    for d in CAV_DOMS:
+                        c0, c1 = dom_slices[d]
+                        entry["cavities"][d] = build_browser_cavity_pack(vf_m[d][0], vf_m[d][1], z_vec[c0:c1].reshape(-1, 3), d)
+                if need_refit:
+                    shared_pkgs, wA_fit_map, wD_fit_map = {}, {}, {}
+                    for d in CAV_DOMS:
+                        v_d, f_d = vf_m[d]
+                        c0, c1 = dom_slices[d]
+                        lm_d = z_vec[c0:c1].reshape(-1, 3)
+                        sdf_fit, _, org_fit, shp_fit = mesh_to_signed_distance_field(v_d, f_d, FIT_SDF_SP_MM, pad_mm=4.2)
+                        n_wf   = np.ceil(np.array([shp_fit[2], shp_fit[1], shp_fit[0]]) * (FIT_SDF_SP_MM / FIT_WT_SP_MM)).astype(int) + 1
+                        shp_wf = (int(n_wf[2]), int(n_wf[1]), int(n_wf[0]))
+                        all_wf = project_landmark_weights_to_3d_grid(lm_d, optA_lm_weights[d] + optD_lm_weights[d], org_fit, FIT_WT_SP_MM, shp_wf)
+                        wA_fit_map[d] = [resample_field_trilinear(wk, org_fit, FIT_WT_SP_MM, org_fit, FIT_SDF_SP_MM, shp_fit, cval=0.0) for wk in all_wf[:3]]
+                        wD_fit_map[d] = [resample_field_trilinear(wk, org_fit, FIT_WT_SP_MM, org_fit, FIT_SDF_SP_MM, shp_fit, cval=0.0) for wk in all_wf[3:]]
+                        raw_g = resample_nrrd_to_grid(find_raw_nrrd(mid, d), org_fit, FIT_SDF_SP_MM, shp_fit)
+                        rep_g = resample_nrrd_to_grid(os.path.join(OPT_DIR, f"{mid}_{d}_repaired.nrrd"), org_fit, FIT_SDF_SP_MM, shp_fit)
+                        shared_pkgs[d] = prepare_shared_side_pkg(sdf_fit, raw_g, rep_g, FIT_SDF_SP_MM)
+                    i_s = subj_to_idx[mid]
+                    entry["fit_a"] = fit_optionA_two_stage(shared_pkgs["right"], shared_pkgs["left"], wA_fit_map["right"], wA_fit_map["left"], entry["psi"])
+                    entry["fit_d"] = fit_optionD_nmf(shared_pkgs["right"], shared_pkgs["left"], wD_fit_map["right"], wD_fit_map["left"], W_nmf_r[i_s], W_nmf_l[i_s], entry["psi"])
+                    del shared_pkgs, wA_fit_map, wD_fit_map
                 if is_real:
                     del vf_m
             with open(v4_path, "w", encoding="utf-8") as fp:
@@ -1272,7 +1395,7 @@ fig.savefig(ab_fig_p, dpi=300, bbox_inches="tight")
 plt.show()
 print(f"\n  -> Saved 4-Panel Ablation Figure: {ab_fig_p}")
 
-
+# %%
 # +
 # =========================================================================
 # 6. FULL-RESOLUTION (0.5 MM) WATERTIGHT CFD STL EXPORTER (OPTION A OR D)
@@ -1361,6 +1484,7 @@ if EXPORT_DEMO_CFD_STLS:
     export_dual_factor_cfd_stl("StdModel_NMF_Phase000", method="nmf", theta_deg=0, recip_amps=(1.0,) * NMF_K)
 
 # +
+
 # %%
 # =========================================================================
 # 7. COMPILE SINGLE 74-MODEL OPTION A vs. OPTION D 3D TROUBLESHOOTER HTML
@@ -2028,7 +2152,7 @@ print(f"    -> {sim_html_path}")
 #    (Leaves _subject_cache_v4/ and the 74-model HTML untouched)
 # =========================================================================
 NMF3_CACHE_JSON = os.path.join(SIM_DIR, "_nmf3_ablation_cache.json")
-FORCE_REBUILD_NMF3 = False
+FORCE_REBUILD_NMF3 = True
 
 print("\n=========================================================================")
 print(" 03 SECTION 8: APPLES-TO-APPLES DOF CHECK (OPT A 4-DOF vs NMF K=3 4-DOF) ")

@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import numpy as np
 import pandas as pd
+import pyvista as pv
 import SimpleITK as sitk
 import shapeworks as sw
 import plotly.graph_objects as go
@@ -66,8 +67,8 @@ for _d in (RUN_DIR, INPUT_DIR, OPT_DIR, MASTER_AUDIT_DIR, AUDIT_2D_DIR, AUDIT_3D
 
 # --- STAGE COMPUTE SWITCHES (Stages 1-3 cached; Stages 4-5 active) ---
 RUN_STAGE_1_REGISTER = False   # Raw ../labels -> 0.5mm isotropic, 6-DOF align to P011, 8mm cutoff
-RUN_STAGE_2_REPAIR   = False   # Choana backstop, perf weld, roof/valve bites, anti-donut, internal bubbles, NCAI CSVs
-RUN_STAGE_3_PHASE0   = False   # Post-repair 35% consensus -> regional closing -> Genus-0 SDF mesh -> Phase-0 particles
+RUN_STAGE_2_REPAIR   = True   # Choana backstop, perf weld, roof/valve bites, anti-donut, internal bubbles, NCAI CSVs
+RUN_STAGE_3_PHASE0   = True   # Post-repair 35% consensus -> regional closing -> Genus-0 SDF mesh -> Phase-0 particles
 RUN_STAGE_4_INIT     = True    # Isotropic 0.16 SDF meshing + 05c-guardrail Selective Flip-Rescue initialization
 RUN_STAGE_5_OPTIMIZE = True    # Domain-separated geodesic optimization -> unified 3-domain .swproj
 
@@ -102,6 +103,7 @@ CLOSING_R_SUP         = 1
 ENABLE_FLAT_CHOANA_SEAL     = True
 ENABLE_ROOF_BITE_REPAIR     = True
 ENABLE_VALVE_BITE_REPAIR    = True
+ENABLE_FLOOR_BITE_REPAIR    = False  # Disabled: preserves natural inferior palate arch (e.g., P064)
 ENABLE_INTERNAL_BUBBLE_FILL = True
 SEAL_INTENSITY              = "medium"
 
@@ -743,37 +745,48 @@ if VIS_STAGE_1:
     run_stage1_verification_visuals()
 
 # %%
+# %%
 # +
 # =========================================================================
-# 3A. STAGE 2 COMPUTE: PATIENT-INTRINSIC CHOANA, PERF, BITE & BUBBLE ENGINE
-#     (Runs BEFORE consensus mask generation — zero circularity!)
+# 3A. STAGE 2 COMPUTE: V7 SHEET-FIRST FLUSH REPAIR, NARROW-GAP SIEVE RESCUE,
+#     ACTIVE-SHEET NON-FUSION, UNDERSIDE FLOOR & DUAL-MASK THIN-WALL GUARD
 # =========================================================================
 SEAL_PRESETS = {
-    "light":  {"overlap_iters": 1, "collar_width_px": 2.5, "weld_lat_reach_vox": 5.0, "max_bridge_vox": 4, "patch_half_thick": 1, "seam_close_radius": 1, "seam_zone_dilate": 1, "second_pass": False},
-    "medium": {"overlap_iters": 2, "collar_width_px": 3.0, "weld_lat_reach_vox": 5.5, "max_bridge_vox": 5, "patch_half_thick": 1, "seam_close_radius": 2, "seam_zone_dilate": 2, "second_pass": False},
-    "strong": {"overlap_iters": 2, "collar_width_px": 3.5, "weld_lat_reach_vox": 6.5, "max_bridge_vox": 6, "patch_half_thick": 1, "seam_close_radius": 2, "seam_zone_dilate": 2, "second_pass": True},
+    "light":  {"overlap_iters": 2, "collar_width_px": 2.5, "weld_lat_reach_vox": 5.0, "max_bridge_vox": 2, "patch_half_thick": 1, "seam_close_radius": 2, "seam_zone_dilate": 1, "second_pass": False},
+    "medium": {"overlap_iters": 3, "collar_width_px": 3.0, "weld_lat_reach_vox": 5.5, "max_bridge_vox": 2, "patch_half_thick": 1, "seam_close_radius": 2, "seam_zone_dilate": 1, "second_pass": False},
+    "strong": {"overlap_iters": 3, "collar_width_px": 3.5, "weld_lat_reach_vox": 6.0, "max_bridge_vox": 3, "patch_half_thick": 1, "seam_close_radius": 2, "seam_zone_dilate": 2, "second_pass": True},
 }
 SEAL_CFG = dict(SEAL_PRESETS[SEAL_INTENSITY])
 
-# --- UPDATED CELL 3A THRESHOLD CONSTANTS ---
+# --- CELL 3A THRESHOLD CONSTANTS ---
+SHEET_PEEL_MAX_VOX   = 6   # 3.0 mm contiguous first-layer medial / floor sheet thickness
+PINHOLE_3D_RADIUS    = 2   # 1.0 mm radius spherical closing for foreshortened <=2.5 mm pinholes
+DORSAL_CRACK_MAX_PX  = 9   # Bridges narrow vertical dorsal fjord cracks <=4.0 mm wide (P052) at z_norm >= 0.70
+
 SUPERIOR_CUT_MIN_VOX, SUPERIOR_CUT_MAX_VOX, ARCH_RELAX_VOX = 2, 4, 2.5
 MIN_ROOF_AREA_MM2, MIN_ROOF_DEPTH_MM, MIN_ROOF_SHOULDER_PROM_MM = 4.5, 2.5, 1.8
 MIN_ROOF_FLANK_ROWS, MIN_ROOF_CENTROID_Z_NORM = 3, 0.58
 MAX_ROOF_CHORD_SLOPE, MIN_MOUTH_OPEN_FULL_FRAC, MIN_BITE_OPEN_FULL_FRAC, FLOOR_CUTOFF_Z_FRAC = 1.15, 0.55, 0.45, 0.42
-# High-crown gentle-slope roof-bite rescue (catches P075 L / P012 while blocking Slope>=1.0 choanal drop-offs)
 CROWN_ROOF_MAX_SLOPE = 0.75
 CROWN_ROOF_MIN_Z_NORM = 0.72
-CROWN_ROOF_MIN_SH_PROM_MM = 0.4
+CROWN_ROOF_MIN_SH_PROM_MM = 0.25
 CROWN_ROOF_MIN_DEPTH_MM = 2.0
+
+# Anterodorsal corner collapse gate (catches P012-style sloping anterodorsal notches while blocking posterior choana)
+ANT_CORNER_MAX_YNORM      = 0.50
+ANT_CORNER_MIN_AREA_MM2   = 20.0
+ANT_CORNER_MIN_DEPTH_MM   = 3.2
+ANT_CORNER_MIN_ZNORM      = 0.68
+ANT_CORNER_MIN_HI_PROM_MM = 8.0
+ANT_CORNER_MIN_LO_PROM_MM = -1.5
+ANT_CORNER_MAX_SLOPE      = 1.25
 
 VALVE_Z_LO_FRAC, VALVE_Z_HI_FRAC, VALVE_Y_MAX_FRAC = 0.04, 0.70, 0.45
 MIN_VALVE_AREA_MM2, MIN_VALVE_DEPTH_MM, MIN_VALVE_LOW_PROM_MM, MIN_VALVE_HIGH_PROM_MM = 4.0, 2.2, 2.0, 1.4
 MAX_VALVE_CHORD_TILT = 1.15
-# Slope-invariant anterior valve collapse rule (catches sloped-bridge bites like P085/P082/P027/P128/P084;
-# lower SLOPED_VALVE_MIN_DEPTH_MM to 2.5 if you also want shallower vestibule notches like P107/P091 filled)
 SLOPED_VALVE_MIN_DEPTH_MM = 3.2
 SLOPED_VALVE_MIN_LOW_PROM_MM = 5.0
-SLOPED_VALVE_MAX_TILT = 0.85  # Raised from 0.65 to capture 0.70 sloped-bridge collapses like P001_R
+SLOPED_VALVE_MAX_TILT = 0.85
 
 
 def make_spherical_selem(radius):
@@ -856,6 +869,7 @@ def _write_slab_avoiding_neighbors(arr_out, grafted_mask, aux_mask, zi, yi, x0, 
 
 
 def fit_septal_reference_surface(arr_raw, domain):
+    """Retained for downstream Stage 4 & audit compatibility."""
     z_occ, y_occ, x_occ = np.where(arr_raw > 0)
     if len(z_occ) == 0:
         return np.zeros(arr_raw.shape[:2], dtype=np.float32), (domain == "left")
@@ -891,6 +905,7 @@ def fit_septal_reference_surface(arr_raw, domain):
 
 
 def detect_septal_offset_cut_depth(arr_raw, X_sep, med_min, min_depth=3, max_depth=8):
+    """Retained for downstream Stage 4, Diagnostic Audit & Meatus Labeler compatibility."""
     zv, yv, xv = np.where(arr_raw > 0)
     if len(xv) == 0:
         return min_depth
@@ -962,6 +977,310 @@ def count_2d_enclosed_holes(binary_2d, use_closing=True, min_px=4, max_px=15000)
         if min_px <= int(np.sum(cm)) <= max_px:
             kept |= cm; nk += 1
     return kept, nk
+
+
+def extract_medial_sheet_and_detached(arr_bin, domain, w_sheet=SHEET_PEEL_MAX_VOX):
+    """
+    Recessed-ray-immune first-layer medial sheet peel + detached lateral turbinate mask:
+      - Uses data-driven medial orientation & 21x21 local percentile envelope so septal
+        perforations never pull x_env laterally into the middle meatus.
+      - Marches contiguously from the medial boundary up to w_sheet vox, stopping at the
+        first 0-voxel (turbinate core) and isolating every voxel past that bone gap in lat_det.
+    """
+    Z, Y, X = arr_bin.shape
+    fg = (arr_bin > 0)
+    sheet = np.zeros_like(fg, dtype=bool)
+    lat_det = np.zeros_like(fg, dtype=bool)
+    if not np.any(fg):
+        return sheet, lat_det, np.full((Z, Y), X * 0.5, dtype=np.float32), (domain == "left")
+
+    z_occ, _, x_occ = np.where(fg)
+    z_p75, z_p25 = np.percentile(z_occ, 75), np.percentile(z_occ, 25)
+    x_top = np.median(x_occ[z_occ >= z_p75])
+    x_mid = np.median(x_occ[(z_occ >= z_p25) & (z_occ < z_p75)])
+    med_min = bool(x_top < x_mid) if abs(x_top - x_mid) > 1.0 else (domain == "left")
+    lat_dir = 1 if med_min else -1
+
+    zy_occ = np.any(fg, axis=2)
+    z_idx, y_idx = np.where(zy_occ)
+    x_med_vals = np.argmax(fg[z_idx, y_idx, :], axis=1).astype(np.float32) if med_min else (X - 1 - np.argmax(fg[z_idx, y_idx, ::-1], axis=1)).astype(np.float32)
+
+    x_raw_map = np.zeros((Z, Y), dtype=np.float32)
+    x_raw_map[z_idx, y_idx] = x_med_vals
+    _, nn_all = ndimage.distance_transform_edt(~zy_occ, return_indices=True)
+    x_filled = x_raw_map[nn_all[0], nn_all[1]]
+
+    pct = 35 if med_min else 65
+    x_local_med = ndimage.percentile_filter(x_filled, percentile=pct, size=21)
+    recess = (x_raw_map - x_local_med) if med_min else (x_local_med - x_raw_map)
+    valid_med = zy_occ & (recess < 3.0)
+    if int(np.sum(valid_med)) < 40:
+        valid_med = zy_occ
+    _, nn_v = ndimage.distance_transform_edt(~valid_med, return_indices=True)
+    x_env = ndimage.gaussian_filter(x_raw_map[nn_v[0], nn_v[1]], sigma=2.5)
+
+    for zi, yi in zip(z_idx, y_idx):
+        xe = int(round(float(x_env[zi, yi])))
+        start_x = None
+        for off in (0, -1, 1, -2, 2, -3, 3):
+            xc = xe + off * lat_dir
+            if 0 <= xc < X and fg[zi, yi, xc]:
+                while 0 <= (xc - lat_dir) < X and fg[zi, yi, xc - lat_dir]:
+                    xc -= lat_dir
+                start_x = xc
+                break
+        if start_x is None:
+            lat_det[zi, yi, fg[zi, yi, :]] = True
+            continue
+        xc, step = start_x, 0
+        while 0 <= xc < X and fg[zi, yi, xc]:
+            if step < int(w_sheet):
+                sheet[zi, yi, xc] = True
+            xc += lat_dir; step += 1
+        while 0 <= xc < X:
+            if fg[zi, yi, xc]:
+                lat_det[zi, yi, xc] = True
+            xc += lat_dir
+
+    return sheet, lat_det, x_env, med_min
+
+
+def extract_floor_sheet_and_detached(arr_bin, w_floor=SHEET_PEEL_MAX_VOX):
+    """
+    Surface-following upward (+Z) first-layer peel for the nasal floor & underside of the
+    inferior meatus + detached superior scroll mask (sup_det).
+    """
+    Z, Y, X = arr_bin.shape
+    fg = (arr_bin > 0)
+    sheet_flr = np.zeros_like(fg, dtype=bool)
+    sup_det = np.zeros_like(fg, dtype=bool)
+    if not np.any(fg):
+        return sheet_flr, sup_det, np.zeros((Y, X), dtype=np.float32)
+
+    yx_occ = np.any(fg, axis=0)
+    y_idx, x_idx = np.where(yx_occ)
+    z_min_vals = np.argmax(fg[:, y_idx, x_idx], axis=0).astype(np.float32)
+
+    z_raw_map = np.zeros((Y, X), dtype=np.float32)
+    z_raw_map[y_idx, x_idx] = z_min_vals
+    _, nn_all = ndimage.distance_transform_edt(~yx_occ, return_indices=True)
+    z_filled = z_raw_map[nn_all[0], nn_all[1]]
+
+    z_local_lo = ndimage.percentile_filter(z_filled, percentile=35, size=21)
+    valid_flr = yx_occ & ((z_raw_map - z_local_lo) < 3.0)
+    if int(np.sum(valid_flr)) < 40:
+        valid_flr = yx_occ
+    _, nn_v = ndimage.distance_transform_edt(~valid_flr, return_indices=True)
+    z_env = ndimage.gaussian_filter(z_raw_map[nn_v[0], nn_v[1]], sigma=2.5)
+
+    for yi, xi in zip(y_idx, x_idx):
+        ze = int(round(float(z_env[yi, xi])))
+        start_z = None
+        for off in (0, -1, 1, -2, 2, -3, 3):
+            zc = ze + off
+            if 0 <= zc < Z and fg[zc, yi, xi]:
+                while zc > 0 and fg[zc - 1, yi, xi]:
+                    zc -= 1
+                start_z = zc
+                break
+        if start_z is None:
+            sup_det[fg[:, yi, xi], yi, xi] = True
+            continue
+        zc, step = start_z, 0
+        while zc < Z and fg[zc, yi, xi]:
+            if step < int(w_floor):
+                sheet_flr[zc, yi, xi] = True
+            zc += 1; step += 1
+        while zc < Z:
+            if fg[zc, yi, xi]:
+                sup_det[zc, yi, xi] = True
+            zc += 1
+
+    return sheet_flr, sup_det, z_env
+
+
+def _contour_patch_passes_thread_test(arr_raw_unpeeled, hm_2d, r_hat_2d, h_hat_2d, axis_mode="x", pad=7):
+    """
+    Universal 3D Two-Sided Thread-Escape Test on UNPEELED raw geometry:
+      1. Missing-Wall Core Check: interpolated surface r_hat(u, w) inside hm_2d must cross
+         missing wall (arr_raw == 0), not an intact bowed lumen.
+      2. Two-Sided 0-Voxel Thread Escape: inside a tight boundary-sealed local 3D crop,
+         a 6-connected 0-voxel thread from the hole core must reach BOTH Side_- and Side_+.
+    """
+    us, ws = np.where(hm_2d)
+    if len(us) == 0:
+        return False
+    Z, Y, X = arr_raw_unpeeled.shape
+    fg = (arr_raw_unpeeled > 0)
+
+    r_vals = r_hat_2d[us, ws]
+    r_lo, r_hi = int(np.floor(np.min(r_vals))) - 3, int(np.ceil(np.max(r_vals))) + 3
+    if axis_mode == "x":
+        z0, z1 = max(0, int(us.min()) - pad), min(Z, int(us.max()) + pad + 1)
+        y0, y1 = max(0, int(ws.min()) - pad), min(Y, int(ws.max()) + pad + 1)
+        x0, x1 = max(0, r_lo - pad), min(X, r_hi + pad + 1)
+    else:
+        z0, z1 = max(0, r_lo - pad), min(Z, r_hi + pad + 1)
+        y0, y1 = max(0, int(us.min()) - pad), min(Y, int(us.max()) + pad + 1)
+        x0, x1 = max(0, int(ws.min()) - pad), min(X, int(ws.max()) + pad + 1)
+
+    crop_fg = fg[z0:z1, y0:y1, x0:x1].copy()
+    if crop_fg.size == 0:
+        return False
+
+    crop_fg[0, :, :] = True; crop_fg[-1, :, :] = True
+    crop_fg[:, 0, :] = True; crop_fg[:, -1, :] = True
+    crop_fg[:, :, 0] = True; crop_fg[:, :, -1] = True
+
+    cZ, cY, cX = crop_fg.shape
+    core_mask = np.zeros_like(crop_fg, dtype=bool)
+    side_neg  = np.zeros_like(crop_fg, dtype=bool)
+    side_pos  = np.zeros_like(crop_fg, dtype=bool)
+    core_total, core_empty = 0, 0
+
+    for u_v, w_v in zip(us, ws):
+        rc = float(r_hat_2d[u_v, w_v])
+        hh = max(1.0, float(h_hat_2d[u_v, w_v]))
+        if axis_mode == "x":
+            zi, yi = u_v - z0, w_v - y0
+            if not (1 <= zi < cZ - 1 and 1 <= yi < cY - 1):
+                continue
+            xi_c = int(np.clip(round(rc) - x0, 1, cX - 2))
+            core_total += 1
+            if not crop_fg[zi, yi, xi_c]:
+                core_empty += 1
+                core_mask[zi, yi, xi_c] = True
+            x_neg_hi = int(np.floor(rc - hh - 1.0)) - x0
+            x_pos_lo = int(np.ceil(rc + hh + 1.0)) - x0
+            if x_neg_hi >= 1:
+                side_neg[zi, yi, max(1, x_neg_hi - 4):min(cX - 1, x_neg_hi + 1)] = True
+            if x_pos_lo <= cX - 2:
+                side_pos[zi, yi, max(1, x_pos_lo):min(cX - 1, x_pos_lo + 5)] = True
+        else:
+            yi, xi = u_v - y0, w_v - x0
+            if not (1 <= yi < cY - 1 and 1 <= xi < cX - 1):
+                continue
+            zi_c = int(np.clip(round(rc) - z0, 1, cZ - 2))
+            core_total += 1
+            if not crop_fg[zi_c, yi, xi]:
+                core_empty += 1
+                core_mask[zi_c, yi, xi] = True
+            z_neg_hi = int(np.floor(rc - hh - 1.0)) - z0
+            z_pos_lo = int(np.ceil(rc + hh + 1.0)) - z0
+            if z_neg_hi >= 1:
+                side_neg[max(1, z_neg_hi - 4):min(cZ - 1, z_neg_hi + 1), yi, xi] = True
+            if z_pos_lo <= cZ - 2:
+                side_pos[max(1, z_pos_lo):min(cZ - 1, z_pos_lo + 5), yi, xi] = True
+
+    if core_total == 0 or (core_empty / float(core_total)) < 0.50 or not np.any(core_mask):
+        return False
+
+    zero_lbl, _ = label(~crop_fg, return_num=True, connectivity=1)
+    core_ids = set(np.unique(zero_lbl[core_mask])) - {0}
+    if not core_ids:
+        return False
+    neg_ids = set(np.unique(zero_lbl[side_neg & (~crop_fg)])) - {0}
+    pos_ids = set(np.unique(zero_lbl[side_pos & (~crop_fg)])) - {0}
+    return len(core_ids & neg_ids) > 0 and len(core_ids & pos_ids) > 0
+
+
+def _stage_flush_medial_slab(cand_pat, arr_out, zi, yi, x_face, thick,
+                             med_min, arr_oth, arr_pha, lat_det_pad1, bridge_x_target=None, max_bridge=2):
+    """Stages a solid `thick`-voxel (1.5 mm) flush medial slab.
+    If lat_det_pad1 blocks lateral extrusion (+lat_dir), completes remaining thickness medially
+    (-lat_dir) so narrow-gap sieve perforations stay solid without touching lat_det."""
+    X = arr_out.shape[2]
+    lat_dir = 1 if med_min else -1
+    xf = int(np.clip(round(float(x_face)), 0, X - 1))
+
+    def _hits_ext(xc):
+        return (arr_oth is not None and arr_oth[zi, yi, xc] > 0) or (arr_pha is not None and arr_pha[zi, yi, xc] > 0)
+
+    for shift in range(0, 3):
+        c0 = xf + shift * lat_dir
+        if 0 <= c0 < X and not _hits_ext(c0):
+            xf = c0; break
+
+    if lat_det_pad1 is not None and lat_det_pad1[zi, yi, xf]:
+        for shift in (1, 2):
+            c0 = xf - shift * lat_dir
+            if 0 <= c0 < X and not _hits_ext(c0) and not lat_det_pad1[zi, yi, c0]:
+                xf = c0; break
+
+    wrote, placed = False, 0
+    for k in range(int(thick)):
+        xc = xf + k * lat_dir
+        if not (0 <= xc < X) or _hits_ext(xc):
+            break
+        if lat_det_pad1 is not None and lat_det_pad1[zi, yi, xc]:
+            break
+        if arr_out[zi, yi, xc] == 0:
+            cand_pat[zi, yi, xc] = 1
+            wrote = True
+        placed += 1
+
+    for m in range(1, int(thick) - placed + 1):
+        xc = xf - m * lat_dir
+        if not (0 <= xc < X) or _hits_ext(xc):
+            break
+        if lat_det_pad1 is not None and lat_det_pad1[zi, yi, xc]:
+            break
+        if arr_out[zi, yi, xc] == 0:
+            cand_pat[zi, yi, xc] = 1
+            wrote = True
+        placed += 1
+
+    if bridge_x_target is not None:
+        xb = int(bridge_x_target)
+        if 0 < abs(xb - xf) <= max_bridge:
+            step_d = 1 if xb > xf else -1
+            for xc in range(xf, xb + step_d, step_d):
+                if not (0 <= xc < X) or _hits_ext(xc):
+                    break
+                if lat_det_pad1 is not None and lat_det_pad1[zi, yi, xc]:
+                    break
+                if arr_out[zi, yi, xc] == 0:
+                    cand_pat[zi, yi, xc] = 1
+                    wrote = True
+    return wrote
+
+
+def _eval_cand_patch_topology(arr_out, cand_pat, detached_other, pad=8):
+    """
+    Evaluates a staged candidate patch in a local 3D crop:
+      Returns (no_fusion, dB1, dB2) where:
+        - no_fusion=False if cand_pat touches detached_other (lat_det or sup_det).
+        - dB1 = min(b1_raw - b1_pre, b1_wld - b1_pre) (<=0 prevents new handles / thimbles).
+        - dB2 = max(b2_raw - b2_pre, b2_wld - b2_pre) (<=0 prevents trapping concavity pockets).
+    """
+    zs, ys, xs = np.where(cand_pat > 0)
+    if len(zs) == 0:
+        return False, 0, 0
+    Z, Y, X = arr_out.shape
+    z0, z1 = max(0, int(zs.min()) - pad), min(Z, int(zs.max()) + pad + 1)
+    y0, y1 = max(0, int(ys.min()) - pad), min(Y, int(ys.max()) + pad + 1)
+    x0, x1 = max(0, int(xs.min()) - pad), min(X, int(xs.max()) + pad + 1)
+
+    c_pat = (cand_pat[z0:z1, y0:y1, x0:x1] > 0)
+    s3 = np.ones((3, 3, 3), dtype=bool)
+    if detached_other is not None:
+        if np.any(ndimage.binary_dilation(c_pat, structure=s3, iterations=1) & detached_other[z0:z1, y0:y1, x0:x1]):
+            return False, 0, 0
+
+    c_pre = (arr_out[z0:z1, y0:y1, x0:x1] > 0)
+    c_aft = c_pre | c_pat
+    seam_z = ndimage.binary_dilation(c_pat, structure=s3, iterations=1)
+    c_wld = c_aft | (ndimage.binary_closing(c_aft, structure=s3) & (~c_aft) & seam_z)
+    if detached_other is not None:
+        c_wld &= ~detached_other[z0:z1, y0:y1, x0:x1]
+    c_wld |= c_pre
+
+    _, b1_pre, b2_pre, _ = compute_betti_3d_exact(c_pre)
+    _, b1_raw, b2_raw, _ = compute_betti_3d_exact(c_aft)
+    _, b1_wld, b2_wld, _ = compute_betti_3d_exact(c_wld)
+    dB1 = min(b1_raw - b1_pre, b1_wld - b1_pre)
+    dB2 = max(b2_raw - b2_pre, b2_wld - b2_pre)
+    return True, int(dB1), int(dB2)
 
 
 def repair_flat_choana_backstop(arr_out, arr_raw, arr_pharynx, arr_other_cav,
@@ -1057,85 +1376,40 @@ def repair_flat_choana_backstop(arr_out, arr_raw, arr_pharynx, arr_other_cav,
     return cho_mask, (added > 0)
 
 
-def repair_oblique_45_hinge_pass(arr_out, grafted_mask, hinge_corridor_3d,
-                                 arr_other_cav, arr_pharynx, sign_mode, seal_cfg, subject_id, domain, verbose=False):
-    Z, Y, X = arr_out.shape
-    u_size = ((Z + X - 1) // 2) + 1
-    zv, yv, xv = np.where((arr_out > 0) & hinge_corridor_3d)
-    if len(zv) == 0:
-        return 0
-    ub = (zv + xv) // 2 if sign_mode > 0 else (zv - xv + (X - 1)) // 2
-    proj = np.zeros((u_size, Y), dtype=bool); proj[ub, yv] = True
-    holes, _ = count_2d_enclosed_holes(proj, True, 3, 4000)
-    if not np.any(holes):
-        return 0
-    sx_arr, cx_arr = np.zeros((u_size, Y), dtype=np.float64), np.zeros((u_size, Y), dtype=np.int32)
-    np.add.at(sx_arr, (ub, yv), xv.astype(np.float64)); np.add.at(cx_arr, (ub, yv), 1)
-    mx = np.divide(sx_arr, np.maximum(cx_arr, 1))
-    safe_z = ndimage.binary_dilation(hinge_corridor_3d, iterations=1)
-    selem_2d = np.ones((3, 3), dtype=bool)
-    lbl_d, n_d = label(holes, return_num=True, connectivity=2)
-    n_p = 0
-    for did in range(1, n_d + 1):
-        hm = (lbl_d == did); hu, hy = np.where(hm)
-        rim = ndimage.binary_dilation(hm, structure=selem_2d, iterations=2) & (~hm) & proj
-        if int(np.sum(rim)) < 5:
-            continue
-        ru, ry = np.where(rim)
-        if not (np.any(ru < np.mean(hu)) and np.any(ru > np.mean(hu)) and np.any(ry < np.mean(hy)) and np.any(ry > np.mean(hy))):
-            continue
-        vr = rim & (cx_arr > 0)
-        if int(np.sum(vr)) < 4 or float(np.std(mx[vr])) > 5.5:
-            continue
-        _, nni = ndimage.distance_transform_edt(~vr, return_indices=True)
-        ix = ndimage.gaussian_filter(mx[nni[0], nni[1]], sigma=1.2)
-        wrote = False
-        for ui, yi in zip(*np.where(ndimage.binary_dilation(hm, structure=selem_2d, iterations=int(seal_cfg["overlap_iters"])) & (hm | rim))):
-            xc = int(round(float(ix[ui, yi])))
-            for ue in (2 * ui, 2 * ui + 1):
-                for dx in (-1, 0, 1):
-                    x_c = xc + dx
-                    z_c = (ue - x_c) if sign_mode > 0 else (ue - (X - 1) + x_c)
-                    if 0 <= z_c < Z and 0 <= x_c < X and safe_z[z_c, yi, x_c]:
-                        if (arr_other_cav is not None and arr_other_cav[z_c, yi, x_c] > 0) or (arr_pharynx is not None and arr_pharynx[z_c, yi, x_c] > 0):
-                            continue
-                        if arr_out[z_c, yi, x_c] == 0:
-                            arr_out[z_c, yi, x_c] = 1; grafted_mask[z_c, yi, x_c] = 1; wrote = True
-        if wrote:
-            n_p += 1
-    return n_p
-
-
-def repair_superior_roof_bites(arr_out, grafted_mask, X_sep, med_is_min, d_grid,
-                               arr_other_cav, arr_pharynx, spacing, subject_id, domain, verbose=False):
+def repair_superior_roof_bites(arr_out, grafted, med_aux, x_env, med_min, sheet_med_active,
+                               lat_det, lat_det_pad1, arr_oth, arr_pha, spacing, ov_i=3, m_br=2):
+    """
+    Runs BEFORE Pass 1 strictly on non-detached medial roof sheet so open dorsal fjords
+    (P052, P116), posterior-crown collapses (P075 L), and anterodorsal notches (P012 L)
+    are capped flush on the medial wall with zero lateral turbinate bloat.
+    """
     sx, sy, sz = float(spacing[0]), float(spacing[1]), float(spacing[2])
     px_area, yz_px = sy * sz, 0.5 * (sy + sz)
     Z, Y, X = arr_out.shape
     rm3, rm2 = np.zeros_like(arr_out, dtype=np.uint8), np.zeros((Z, Y), dtype=bool)
-    meta = {"n_bites": 0, "area_mm2": 0.0, "max_depth_mm": 0.0, "max_mouth_mm": 0.0, "sup_cut_vox": -1}
+    meta = {"n_bites": 0, "area_mm2": 0.0, "max_depth_mm": 0.0, "max_mouth_mm": 0.0, "sup_cut_vox": SHEET_PEEL_MAX_VOX}
     z_all = np.where(arr_out > 0)[0]
     if len(z_all) == 0:
         return rm3, rm2, meta
     z_min, z_max = int(np.min(z_all)), int(np.max(z_all))
     z_span = max(1, z_max - z_min)
     z_floor = z_min + int(FLOOR_CUTOFF_Z_FRAC * z_span)
-    d_cut_s = detect_superior_cut_depth(arr_out, X_sep, med_is_min, z_min + int(0.45 * z_span))
-    meta["sup_cut_vox"] = d_cut_s
+    ant_min = detect_ant_is_min_y(arr_out, arr_pha)
+    selem = np.ones((3, 3), dtype=bool)
 
-    z_nv = (np.arange(Z, dtype=np.float32) - float(z_min)) / float(z_span)
-    arch_r = np.clip((z_nv - 0.78) / 0.10, 0.0, 1.0)
-    d_lim = (float(d_cut_s) + ARCH_RELAX_VOX * arch_r)[:, None, None]
-    sup_peel = (arr_out > 0) & (d_grid >= -3.0) & (d_grid <= d_lim)
-    wld_band = (arr_out > 0) & (d_grid >= -4.0) & (d_grid <= (d_lim + 2.5))
-    pm_raw = np.any(sup_peel, axis=2)
+    sup_sheet = sheet_med_active | (ndimage.binary_dilation(sheet_med_active, iterations=1) & (arr_out > 0) & (~lat_det))
+    rep_full = ndimage.binary_fill_holes(np.any(arr_out > 0, axis=2))
+    pm_raw = np.any(sup_sheet, axis=2)
     if int(np.sum(pm_raw)) < 80:
         return rm3, rm2, meta
     lm, nm = label(pm_raw, return_num=True, connectivity=2)
     pm = (lm == (int(np.argmax([int(np.sum(lm == i)) for i in range(1, nm + 1)])) + 1)) if nm > 1 else pm_raw
-    rep_full = ndimage.binary_fill_holes(np.any(arr_out > 0, axis=2))
     ys_v = np.where(np.any(pm, axis=0))[0]
     if len(ys_v) < 10:
         return rm3, rm2, meta
+    y_min_p, y_max_p = int(ys_v[0]), int(ys_v[-1])
+    y_span_p = max(1, y_max_p - y_min_p)
+
     z_rf = np.full(Y, -1.0); z_rv = (Z - 1) - np.argmax(pm[::-1, ys_v], axis=0); z_rf[ys_v] = z_rv
     hy, hz = upper_convex_hull_1d(ys_v, z_rv)
     zh = np.interp(np.arange(Y, dtype=np.float64), hy, hz)
@@ -1143,87 +1417,527 @@ def repair_superior_roof_bites(arr_out, grafted_mask, X_sep, med_is_min, d_grid,
     bays = uh & (~ndimage.binary_fill_holes(pm))
     if not np.any(bays):
         return rm3, rm2, meta
-    selem = np.ones((3, 3), dtype=bool)
     chord = uh & ndimage.binary_dilation(~uh, structure=selem, iterations=1)
     chord[max(0, z_floor - 1):min(Z, z_floor + 2), :] = False
 
     lb, nb = label(bays, return_num=True, connectivity=2)
+    comb_cands, acc_bays = [], []
     n_acc, max_d, max_m = 0, 0.0, 0.0
+
     for bid in range(1, nb + 1):
         bm = (lb == bid)
-        if float(np.sum(bm)) * px_area < MIN_ROOF_AREA_MM2:
+        area_mm2 = float(np.sum(bm)) * px_area
+        if area_mm2 < 0.25:
             continue
         bz, by = np.where(bm); mpx = bm & chord
-        if int(np.sum(mpx)) < 3:
+        if int(np.sum(mpx)) < 1:
             continue
         mz, my = np.where(mpx)
-        if float(np.mean(mz)) <= float(np.mean(bz)) + 0.3:
-            continue
         d_mm = float(np.max(ndimage.distance_transform_edt(~mpx)[bm])) * yz_px
         oy = np.argsort(my)
         slope = (abs(float(mz[oy[-1]] - mz[oy[0]])) * sz) / max(abs(float(my[oy[-1]] - my[oy[0]])) * sy, 1e-4)
-        lsl, rsl = z_rf[max(0, int(np.min(by)) - 4):min(Y, int(np.min(by)) + 2)], z_rf[max(0, int(np.max(by)) - 1):min(Y, int(np.max(by)) + 5)]
-        prom = min((float(np.max(lsl)) if len(lsl) else -1.0) - float(np.min(bz)), (float(np.max(rsl)) if len(rsl) else -1.0) - float(np.min(bz))) * sz
+        y0_b, y1_b = int(np.min(by)), int(np.max(by))
+        lsl, rsl = z_rf[max(0, y0_b - 5):min(Y, y0_b + 2)], z_rf[max(0, y1_b - 1):min(Y, y1_b + 6)]
+        prom_l = ((float(np.max(lsl)) if len(lsl) else -1.0) - float(np.min(bz))) * sz
+        prom_r = ((float(np.max(rsl)) if len(rsl) else -1.0) - float(np.min(bz))) * sz
+        prom = min(prom_l, prom_r)
         flanked = sum(1 for zr in np.unique(bz) if (int(np.min(by[bz == zr])) > 0 and np.any(pm[zr, :int(np.min(by[bz == zr]))])) and (int(np.max(by[bz == zr])) + 1 < Y and np.any(pm[zr, int(np.max(by[bz == zr])) + 1:])))
         cz_n = (float(np.mean(bz)) - z_min) / z_span
+        cy_n = (float(np.mean(by)) - y_min_p) / y_span_p
+        if not ant_min:
+            cy_n = 1.0 - cy_n
 
         if float(np.mean(~rep_full[mpx])) < MIN_MOUTH_OPEN_FULL_FRAC or float(np.mean(~rep_full[bm])) < MIN_BITE_OPEN_FULL_FRAC:
             continue
 
-        # Standard two-shoulder roof bite OR high-crown gentle-slope roof collapse (e.g., P075 L, P012)
-        std_pass = (d_mm >= MIN_ROOF_DEPTH_MM and cz_n >= MIN_ROOF_CENTROID_Z_NORM and
+        std_pass = (area_mm2 >= MIN_ROOF_AREA_MM2 and d_mm >= MIN_ROOF_DEPTH_MM and cz_n >= MIN_ROOF_CENTROID_Z_NORM and
                     prom >= MIN_ROOF_SHOULDER_PROM_MM and slope <= MAX_ROOF_CHORD_SLOPE and flanked >= MIN_ROOF_FLANK_ROWS)
-        crown_pass = (d_mm >= CROWN_ROOF_MIN_DEPTH_MM and cz_n >= CROWN_ROOF_MIN_Z_NORM and
-                      prom >= CROWN_ROOF_MIN_SH_PROM_MM and slope <= CROWN_ROOF_MAX_SLOPE and flanked >= 2)
-        if not (std_pass or crown_pass):
-            continue
+        crown_pass = (area_mm2 >= MIN_ROOF_AREA_MM2 and d_mm >= CROWN_ROOF_MIN_DEPTH_MM and cz_n >= CROWN_ROOF_MIN_Z_NORM and
+                      prom >= CROWN_ROOF_MIN_SH_PROM_MM and slope <= CROWN_ROOF_MAX_SLOPE and
+                      (flanked >= 2 or (area_mm2 >= 25.0 and d_mm >= 3.0 and flanked >= 1)))
+        ant_corner_pass = (cy_n <= ANT_CORNER_MAX_YNORM and area_mm2 >= ANT_CORNER_MIN_AREA_MM2 and
+                           d_mm >= ANT_CORNER_MIN_DEPTH_MM and cz_n >= ANT_CORNER_MIN_ZNORM and
+                           max(prom_l, prom_r) >= ANT_CORNER_MIN_HI_PROM_MM and
+                           min(prom_l, prom_r) >= ANT_CORNER_MIN_LO_PROM_MM and slope <= ANT_CORNER_MAX_SLOPE)
 
-        rim = ndimage.binary_dilation(bm, structure=selem, iterations=2) & (~bm) & pm
-        rz, ry = np.where(rim)
-        if len(rz) < 6:
+        if std_pass or crown_pass or ant_corner_pass:
+            acc_bays.append((bm, d_mm, mz, my))
+        elif (cz_n >= 0.70 and 0.15 <= cy_n <= 0.85 and d_mm >= 1.2 and slope <= 0.85):
+            comb_cands.append({"bm": bm, "area": area_mm2, "d": d_mm, "y0": y0_b, "y1": y1_b, "pl": prom_l, "pr": prom_r, "mz": mz, "my": my})
+
+    comb_cands.sort(key=lambda c: c["y0"])
+    i_c = 0
+    while i_c < len(comb_cands):
+        grp = [comb_cands[i_c]]
+        j_c = i_c + 1
+        while j_c < len(comb_cands) and (comb_cands[j_c]["y0"] - grp[-1]["y1"]) <= 10:
+            grp.append(comb_cands[j_c]); j_c += 1
+        tot_a = sum(g["area"] for g in grp)
+        max_dg = max(g["d"] for g in grp)
+        out_pl, out_pr = grp[0]["pl"], grp[-1]["pr"]
+        if len(grp) >= 2 and tot_a >= 3.5 and max_dg >= 1.5 and min(out_pl, out_pr) >= 1.0:
+            for g in grp:
+                acc_bays.append((g["bm"], g["d"], g["mz"], g["my"]))
+        i_c = j_c
+
+    for bm, d_mm, mz, my in acc_bays:
+        rim = ndimage.binary_dilation(bm, structure=selem, iterations=3) & (~bm) & pm
+        apron = ndimage.binary_dilation(bm, structure=selem, iterations=ov_i) & (~bm) & pm
+        if int(np.sum(rim)) < 5:
             continue
-        thks, rdc, vc = [], np.zeros((Z, Y), dtype=np.float32), np.zeros((Z, Y), dtype=bool)
-        rdw, vw, nrx = np.zeros((Z, Y), dtype=np.float32), np.zeros((Z, Y), dtype=bool), np.full((Z, Y), np.nan, dtype=np.float32)
-        for zi, yi in zip(rz, ry):
-            xs = np.where(sup_peel[zi, yi, :])[0]
-            if len(xs):
-                xe = xs[0] if med_is_min else xs[-1]
-                cl = xs[xs <= xe + 3] if med_is_min else xs[xs >= xe - 3]
-                thks.append(len(cl)); xm = float(np.median(cl))
-                rdc[zi, yi], vc[zi, yi] = ((xm - float(X_sep[zi, yi])) if med_is_min else (float(X_sep[zi, yi]) - xm)), True
-            xw = np.where(wld_band[zi, yi, :])[0]
-            if len(xw):
-                xe = xw[0] if med_is_min else xw[-1]
-                xm = float(np.median(xw[xw <= xe + 3] if med_is_min else xw[xw >= xe - 3]))
-                rdw[zi, yi], vw[zi, yi], nrx[zi, yi] = ((xm - float(X_sep[zi, yi])) if med_is_min else (float(X_sep[zi, yi]) - xm)), True, xm
-        if int(np.sum(vc)) < 5:
+        xf_r, vr = np.zeros((Z, Y), dtype=np.float32), np.zeros((Z, Y), dtype=bool)
+        nat_face = np.full((Z, Y), -1, dtype=np.int32)
+        for zi, yi in zip(*np.where(rim | apron)):
+            xs = np.where(sup_sheet[zi, yi, :])[0]
+            if len(xs) == 0:
+                continue
+            bx = int(xs.min()) if med_min else int(xs.max())
+            nat_face[zi, yi] = bx
+            if rim[zi, yi]:
+                xf_r[zi, yi], vr[zi, yi] = float(bx), True
+        if int(np.sum(vr)) < 4:
             continue
-        mt = float(np.clip(np.median(thks), 2.0, float(d_cut_s) + 1.0))
-        hl, hh = int(np.floor((mt - 1.0) / 2.0)), int(np.ceil((mt - 1.0) / 2.0))
-        _, nnc = ndimage.distance_transform_edt(~vc, return_indices=True)
-        idc = np.clip(ndimage.gaussian_filter(rdc[nnc[0], nnc[1]], sigma=1.8), -2.0, (2.0 + ARCH_RELAX_VOX * arch_r)[:, None])
-        if int(np.sum(vw)) >= 4:
-            _, nnw = ndimage.distance_transform_edt(~vw, return_indices=True)
-            idw = np.clip(ndimage.gaussian_filter(rdw[nnw[0], nnw[1]], sigma=1.2), -3.5, (float(d_cut_s) + 1.5 + ARCH_RELAX_VOX * arch_r)[:, None])
-        else:
-            idw = idc
-        cw = np.clip(1.0 - (ndimage.distance_transform_edt(bm) / 3.0), 0.0, 1.0)
-        ix = (X_sep + (1.0 - cw) * idc + cw * idw) if med_is_min else (X_sep - ((1.0 - cw) * idc + cw * idw))
-        ov_r = ndimage.binary_dilation(bm, structure=selem, iterations=2) & (~bm) & vw
-        wrote = False
-        for zi, yi in zip(*np.where(bm | ov_r)):
-            xc = int(np.clip(round(float(ix[zi, yi])), 0, X - 1))
-            x0, x1 = max(0, xc - hl), min(X, xc + hh + 1)
-            if ov_r[zi, yi] and not np.isnan(nrx[zi, yi]) and abs(int(round(float(nrx[zi, yi]))) - xc) <= 4:
-                xn = int(round(float(nrx[zi, yi])))
-                x0, x1 = max(0, min(x0, xn)), min(X, max(x1, xn + 1))
-            if _write_slab_avoiding_neighbors(arr_out, grafted_mask, rm3, zi, yi, x0, x1, med_is_min, arr_other_cav, arr_pharynx, 4):
-                wrote = True
-        if wrote:
+        _, nni = ndimage.distance_transform_edt(~vr, return_indices=True)
+        ix_face = ndimage.gaussian_filter(xf_r[nni[0], nni[1]], sigma=1.6)
+        cand_pat = np.zeros_like(arr_out, dtype=np.uint8)
+        for zi, yi in zip(*np.where(bm | apron)):
+            br_t = int(nat_face[zi, yi]) if (apron[zi, yi] and nat_face[zi, yi] >= 0) else None
+            _stage_flush_medial_slab(cand_pat, arr_out, zi, yi, ix_face[zi, yi],
+                                     3 if bm[zi, yi] else 2, med_min, arr_oth, arr_pha, lat_det_pad1, br_t, max_bridge=m_br)
+        if np.any(cand_pat > 0):
+            arr_out[cand_pat > 0] = 1; grafted[cand_pat > 0] = 1
+            med_aux[cand_pat > 0] = 1; rm3[cand_pat > 0] = 1
             rm2 |= bm; n_acc += 1; max_d = max(max_d, d_mm)
             max_m = max(max_m, float(np.hypot((np.max(mz) - np.min(mz)) * sz, (np.max(my) - np.min(my)) * sy)))
+
     meta.update(n_bites=n_acc, area_mm2=round(float(np.sum(rm2)) * px_area, 2), max_depth_mm=round(max_d, 2), max_mouth_mm=round(max_m, 2))
     return rm3, rm2, meta
+
+
+def repair_yz_septal_flush(arr_out, grafted, med_aux, arr_raw, sheet_med_active, lat_det, lat_det_pad1, x_env, med_min,
+                           arr_oth, arr_pha, is_sheet_pass, ov_i=3, m_br=2, bridge_dorsal_cracks=False):
+    """
+    Non-thimble YZ perforation interpolator:
+      - Pass 1B (is_sheet_pass=True) runs FIRST strictly on sheet_med_active (flat septal plate,
+        zero middle-meatus thimble). Accepts holes passing:
+          1) Two-Sided Thread Test (with dB1 <= 0), OR
+          2) Strict local handle drop (dB1 < 0 and dB2 <= 0), OR
+          3) Narrow-gap sieve check (n_hm <= 25, dB1 <= 0, dB2 <= 0, empty_face >= 0.85,
+             empty_lat2 <= 0.15) — seals P052 #10/#11 sieve craters while rejecting P035 concavities.
+      - Pass 1A (is_sheet_pass=False) runs SECOND on remaining full-volume dorsal holes with
+        anti-thimble rim depth guard and local Δβ₁ <= 0 verification.
+    """
+    Z, Y, X = arr_out.shape
+    lat_dir = 1 if med_min else -1
+    selem = np.ones((3, 3), dtype=bool)
+    src_vol = sheet_med_active if is_sheet_pass else (arr_out > 0)
+    proj = np.any(src_vol, axis=2)
+    if not np.any(proj):
+        return 0
+
+    proj_detect = proj.copy()
+    if bridge_dorsal_cracks:
+        zs_p = np.where(proj)[0]
+        if len(zs_p) > 0:
+            z_lo_p, z_hi_p = int(zs_p.min()), int(zs_p.max())
+            z_dors = z_lo_p + int(0.70 * max(1, z_hi_p - z_lo_p))
+            proj_detect[z_dors:, :] |= ndimage.binary_closing(proj[z_dors:, :], structure=np.ones((1, DORSAL_CRACK_MAX_PX), dtype=bool))
+
+    holes_base = ndimage.binary_fill_holes(proj_detect) & (~proj)
+    if not np.any(holes_base):
+        return 0
+
+    lh, nh = label(holes_base, return_num=True, connectivity=2)
+    n_acc = 0
+    for hid in range(1, nh + 1):
+        hm = (lh == hid); n_hm = int(np.sum(hm))
+        if n_hm < 1 or n_hm > 15000:
+            continue
+        hz, hy = np.where(hm)
+        inner_rim = ndimage.binary_dilation(hm, structure=selem, iterations=2) & (~hm) & proj
+        outer_rim = ndimage.binary_dilation(hm, structure=selem, iterations=5) & (~ndimage.binary_dilation(hm, structure=selem, iterations=1)) & proj
+        if int(np.sum(inner_rim)) < 4:
+            continue
+        rz, ry = np.where(inner_rim)
+        if n_hm >= 4 and not (np.any(ry < np.mean(hy)) and np.any(ry > np.mean(hy))):
+            continue
+        if (not bridge_dorsal_cracks) and n_hm >= 4 and not (np.any(rz < np.mean(hz)) and np.any(rz > np.mean(hz))):
+            continue
+
+        apron = ndimage.binary_dilation(hm, structure=selem, iterations=ov_i) & (~hm) & proj
+        xf_in, v_in   = np.zeros((Z, Y), dtype=np.float32), np.zeros((Z, Y), dtype=bool)
+        xf_out, v_out = np.zeros((Z, Y), dtype=np.float32), np.zeros((Z, Y), dtype=bool)
+        native_face   = np.full((Z, Y), -1, dtype=np.int32)
+        n_rim_lat_fallback = 0
+
+        for zi, yi in zip(*np.where(inner_rim | outer_rim | apron)):
+            xs = np.where(sheet_med_active[zi, yi, :])[0]
+            if len(xs) > 0:
+                bx = int(xs.min()) if med_min else int(xs.max())
+            elif not is_sheet_pass:
+                xs_f = np.where(arr_out[zi, yi, :] > 0)[0]
+                if len(xs_f) == 0:
+                    continue
+                bx = int(xs_f.min()) if med_min else int(xs_f.max())
+                if inner_rim[zi, yi] and lat_det[zi, yi, bx]:
+                    n_rim_lat_fallback += 1
+            else:
+                continue
+            native_face[zi, yi] = bx
+            if inner_rim[zi, yi]: xf_in[zi, yi], v_in[zi, yi] = float(bx), True
+            if outer_rim[zi, yi]: xf_out[zi, yi], v_out[zi, yi] = float(bx), True
+
+        n_vin = int(np.sum(v_in))
+        if n_vin < (3 if is_sheet_pass else 4):
+            continue
+        if (not is_sheet_pass) and (n_rim_lat_fallback > 0.20 * n_vin or float(np.std(xf_in[v_in])) > 3.5):
+            continue
+
+        _, nni_in = ndimage.distance_transform_edt(~v_in, return_indices=True)
+        ix_w = ndimage.gaussian_filter(xf_in[nni_in[0], nni_in[1]], sigma=1.1)
+        if int(np.sum(v_out)) >= 6:
+            _, nni_out = ndimage.distance_transform_edt(~v_out, return_indices=True)
+            ix_c = ndimage.gaussian_filter(xf_out[nni_out[0], nni_out[1]], sigma=1.8)
+        else:
+            ix_c = ndimage.gaussian_filter(xf_in[nni_in[0], nni_in[1]], sigma=1.6)
+
+        cw = np.clip(1.0 - (ndimage.distance_transform_edt(hm) / 3.0), 0.0, 1.0)
+        ix_face = (1.0 - cw) * ix_c + cw * (0.55 * ix_c + 0.45 * ix_w)
+
+        thr_ok = True
+        if is_sheet_pass:
+            ix_mid = ix_face + 1.0 * float(lat_dir)
+            thr_ok = _contour_patch_passes_thread_test(arr_raw, hm, ix_mid, np.ones_like(ix_mid), axis_mode="x", pad=7)
+
+        cand_pat = np.zeros_like(arr_out, dtype=np.uint8)
+        for zi, yi in zip(*np.where(hm | apron)):
+            br_t = int(native_face[zi, yi]) if (apron[zi, yi] and native_face[zi, yi] >= 0) else None
+            _stage_flush_medial_slab(cand_pat, arr_out, zi, yi, ix_face[zi, yi],
+                                     3 if hm[zi, yi] else 2, med_min, arr_oth, arr_pha, lat_det_pad1, br_t, max_bridge=m_br)
+
+        if not np.any(cand_pat > 0):
+            continue
+        no_fuse, dB1, dB2 = _eval_cand_patch_topology(arr_out, cand_pat, lat_det, pad=8)
+        if not no_fuse:
+            continue
+        if is_sheet_pass:
+            xs_0 = np.clip(np.round(ix_face[hz, hy]).astype(int), 0, X - 1)
+            xs_2 = np.clip(np.round(ix_face[hz, hy] + 2.0 * float(lat_dir)).astype(int), 0, X - 1)
+            empty_face = float(np.mean(arr_raw[hz, hy, xs_0] == 0))
+            empty_lat2 = float(np.mean(arr_raw[hz, hy, xs_2] == 0))
+            narrow_sieve_ok = (n_hm <= 65 and dB1 <= 0 and dB2 <= 0 and empty_face >= 0.80 and empty_lat2 <= 0.20)
+            accept = (thr_ok and dB1 <= 0) or ((not thr_ok) and dB1 < 0 and dB2 <= 0) or narrow_sieve_ok
+        else:
+            accept = (dB1 <= 0)
+
+        if accept:
+            arr_out[cand_pat > 0] = 1; grafted[cand_pat > 0] = 1; med_aux[cand_pat > 0] = 1
+            n_acc += 1
+    return n_acc
+
+
+def repair_xy_floor_flush(arr_out, grafted, flr_aux, arr_raw, sheet_flr, sup_det, sup_det_pad1, arr_oth, arr_pha, ov_i=3):
+    """Sheet-first underside inferior-meatus / floor repair (fixes P020/P058 undersides, leaves P064 clean)."""
+    Z, Y, X = arr_out.shape
+    selem = np.ones((3, 3), dtype=bool)
+    n_acc = 0
+    for is_sheet in (True, False):
+        sheet_flr_act = sheet_flr | (flr_aux > 0)
+        src_v = sheet_flr_act if is_sheet else (arr_out > 0)
+        proj = np.any(src_v, axis=0)
+        h_xy, _ = count_2d_enclosed_holes(proj, False, 1, 2500)
+        if not np.any(h_xy):
+            continue
+        lf, nf = label(h_xy, return_num=True, connectivity=2)
+        for fid in range(1, nf + 1):
+            fm = (lf == fid); n_fm = int(np.sum(fm))
+            inner_rim = ndimage.binary_dilation(fm, structure=selem, iterations=2) & (~fm) & proj
+            outer_rim = ndimage.binary_dilation(fm, structure=selem, iterations=4) & (~ndimage.binary_dilation(fm, structure=selem, iterations=1)) & proj
+            if int(np.sum(inner_rim)) < 5:
+                continue
+            ry, rx = np.where(inner_rim); hy, hx = np.where(fm)
+            if n_fm >= 4 and not (np.any(ry < np.mean(hy)) and np.any(ry > np.mean(hy)) and np.any(rx < np.mean(hx)) and np.any(rx > np.mean(hx))):
+                continue
+
+            apron = ndimage.binary_dilation(fm, structure=selem, iterations=ov_i) & (~fm) & proj
+            zf_in, v_in   = np.zeros((Y, X), dtype=np.float32), np.zeros((Y, X), dtype=bool)
+            zf_out, v_out = np.zeros((Y, X), dtype=np.float32), np.zeros((Y, X), dtype=bool)
+            for yi, xi in zip(*np.where(inner_rim | outer_rim)):
+                zs = np.where(sheet_flr_act[:, yi, xi])[0]
+                if len(zs) == 0:
+                    continue
+                zf = float(zs.min())
+                if inner_rim[yi, xi]: zf_in[yi, xi], v_in[yi, xi] = zf, True
+                if outer_rim[yi, xi]: zf_out[yi, xi], v_out[yi, xi] = zf, True
+
+            if int(np.sum(v_in)) < 4:
+                continue
+            _, nni_in = ndimage.distance_transform_edt(~v_in, return_indices=True)
+            iz_w = ndimage.gaussian_filter(zf_in[nni_in[0], nni_in[1]], sigma=1.1)
+            if int(np.sum(v_out)) >= 6:
+                _, nni_out = ndimage.distance_transform_edt(~v_out, return_indices=True)
+                iz_c = ndimage.gaussian_filter(zf_out[nni_out[0], nni_out[1]], sigma=1.8)
+            else:
+                iz_c = iz_w
+            cw = np.clip(1.0 - (ndimage.distance_transform_edt(fm) / 3.0), 0.0, 1.0)
+            iz_face = (1.0 - cw) * iz_c + cw * (0.55 * iz_c + 0.45 * iz_w)
+
+            thr_ok = True
+            if is_sheet:
+                thr_ok = _contour_patch_passes_thread_test(arr_raw, fm, iz_face + 1.0, np.ones_like(iz_face), axis_mode="z", pad=7)
+
+            cand_pat = np.zeros_like(arr_out, dtype=np.uint8)
+            for yi, xi in zip(*np.where(fm | apron)):
+                zf = int(np.clip(round(float(iz_face[yi, xi])), 0, Z - 1))
+                for k in range(3 if fm[yi, xi] else 2):
+                    zci = zf + k
+                    if not (0 <= zci < Z):
+                        break
+                    if (arr_oth is not None and arr_oth[zci, yi, xi] > 0) or (arr_pha is not None and arr_pha[zci, yi, xi] > 0):
+                        break
+                    if sup_det_pad1[zci, yi, xi]:
+                        break
+                    if arr_out[zci, yi, xi] == 0:
+                        cand_pat[zci, yi, xi] = 1
+
+            if not np.any(cand_pat > 0):
+                continue
+            no_fuse, dB1, dB2 = _eval_cand_patch_topology(arr_out, cand_pat, sup_det, pad=8)
+            if not no_fuse:
+                continue
+            accept = ((thr_ok and dB1 <= 0) or ((not thr_ok) and dB1 < 0 and dB2 <= 0)) if is_sheet else (dB1 <= 0)
+            if accept:
+                arr_out[cand_pat > 0] = 1; grafted[cand_pat > 0] = 1; flr_aux[cand_pat > 0] = 1
+                n_acc += 1
+    return n_acc
+
+
+def _oblique_sheet_candidates(sheet_med_active, arr_out, med_min, lat_det_pad1,
+                              arr_oth, arr_pha, plane="xy", slope_den=2, sign_mode=+1):
+    """
+    Lossless discrete oblique flashlight STRICTLY on sheet_med_active (zero cross-gap averaging):
+      - slope_den=2 -> ±26.6° (closes the 15°–30° angular blind spot)
+      - slope_den=1 -> ±45.0° (steep wall flares)
+    """
+    Z, Y, X = arr_out.shape
+    lat_dir = 1 if med_min else -1
+    selem_2d = np.ones((3, 3), dtype=bool)
+    cand_all = np.zeros_like(arr_out, dtype=np.uint8)
+    zv, yv, xv = np.where(sheet_med_active)
+    if len(zv) == 0:
+        return cand_all
+
+    safe_z = ndimage.binary_dilation(sheet_med_active, iterations=2)
+
+    if plane == "xy":
+        if slope_den == 2:
+            u_size = ((2 * (Y - 1) + (X - 1)) // 2) + 2
+            ub = (2 * yv + xv) // 2 if sign_mode > 0 else (2 * yv - xv + (X - 1)) // 2
+        else:
+            u_size = ((Y + X - 1) // 2) + 1
+            ub = (yv + xv) // 2 if sign_mode > 0 else (yv - xv + (X - 1)) // 2
+
+        proj = np.zeros((Z, u_size), dtype=bool); proj[zv, ub] = True
+        holes, _ = count_2d_enclosed_holes(proj, False, 1, 2500)
+        if not np.any(holes):
+            return cand_all
+
+        init_v = X if med_min else -1
+        fx = np.full((Z, u_size), init_v, dtype=np.int32)
+        if med_min: np.minimum.at(fx, (zv, ub), xv)
+        else:       np.maximum.at(fx, (zv, ub), xv)
+        has_x = (fx < X) if med_min else (fx >= 0)
+
+        lbl_d, n_d = label(holes, return_num=True, connectivity=2)
+        for did in range(1, n_d + 1):
+            hm = (lbl_d == did); hz, hu = np.where(hm)
+            rim = ndimage.binary_dilation(hm, structure=selem_2d, iterations=2) & (~hm) & proj & has_x
+            if int(np.sum(rim)) < 4:
+                continue
+            rz, ru = np.where(rim)
+            if int(np.sum(hm)) >= 4 and not (np.any(rz < np.mean(hz)) and np.any(rz > np.mean(hz)) and np.any(ru < np.mean(hu)) and np.any(ru > np.mean(hu))):
+                continue
+            if float(np.std(fx[rim])) > 5.5:
+                continue
+            _, nni = ndimage.distance_transform_edt(~rim, return_indices=True)
+            ix = ndimage.gaussian_filter(fx[nni[0], nni[1]].astype(np.float32), sigma=1.2)
+            apron = ndimage.binary_dilation(hm, structure=selem_2d, iterations=2) & (~hm) & proj
+            for zi, ui in zip(*np.where(hm | apron)):
+                xf = int(round(float(ix[zi, ui])))
+                for k in range(3 if hm[zi, ui] else 2):
+                    xc = xf + k * lat_dir
+                    if not (0 <= xc < X):
+                        continue
+                    if slope_den == 2:
+                        yc_list = [ui - (xc >> 1)] if sign_mode > 0 else [ui - ((X - 1 - xc) // 2)]
+                    else:
+                        yc_list = [(2 * ui - xc) if sign_mode > 0 else (2 * ui - (X - 1) + xc),
+                                   (2 * ui + 1 - xc) if sign_mode > 0 else (2 * ui + 1 - (X - 1) + xc)]
+                    for yc in yc_list:
+                        if 0 <= yc < Y and safe_z[zi, yc, xc]:
+                            if lat_det_pad1[zi, yc, xc]:
+                                continue
+                            if (arr_oth is not None and arr_oth[zi, yc, xc] > 0) or (arr_pha is not None and arr_pha[zi, yc, xc] > 0):
+                                continue
+                            if arr_out[zi, yc, xc] == 0:
+                                cand_all[zi, yc, xc] = 1
+        return cand_all
+
+    # plane == "xz"
+    if slope_den == 2:
+        u_size = ((2 * (Z - 1) + (X - 1)) // 2) + 2
+        ub = (2 * zv + xv) // 2 if sign_mode > 0 else (2 * zv - xv + (X - 1)) // 2
+    else:
+        u_size = ((Z + X - 1) // 2) + 1
+        ub = (zv + xv) // 2 if sign_mode > 0 else (zv - xv + (X - 1)) // 2
+
+    proj = np.zeros((u_size, Y), dtype=bool); proj[ub, yv] = True
+    holes, _ = count_2d_enclosed_holes(proj, False, 1, 2500)
+    if not np.any(holes):
+        return cand_all
+    init_v = X if med_min else -1
+    fx = np.full((u_size, Y), init_v, dtype=np.int32)
+    if med_min: np.minimum.at(fx, (ub, yv), xv)
+    else:       np.maximum.at(fx, (ub, yv), xv)
+    has_x = (fx < X) if med_min else (fx >= 0)
+
+    lbl_d, n_d = label(holes, return_num=True, connectivity=2)
+    for did in range(1, n_d + 1):
+        hm = (lbl_d == did); hu, hy = np.where(hm)
+        rim = ndimage.binary_dilation(hm, structure=selem_2d, iterations=2) & (~hm) & proj & has_x
+        if int(np.sum(rim)) < 4:
+            continue
+        ru, ry = np.where(rim)
+        if int(np.sum(hm)) >= 4 and not (np.any(ru < np.mean(hu)) and np.any(ru > np.mean(hu)) and np.any(ry < np.mean(hy)) and np.any(ry > np.mean(hy))):
+            continue
+        if float(np.std(fx[rim])) > 5.5:
+            continue
+        _, nni = ndimage.distance_transform_edt(~rim, return_indices=True)
+        ix = ndimage.gaussian_filter(fx[nni[0], nni[1]].astype(np.float32), sigma=1.2)
+        apron = ndimage.binary_dilation(hm, structure=selem_2d, iterations=2) & (~hm) & proj
+        for ui, yi in zip(*np.where(hm | apron)):
+            xf = int(round(float(ix[ui, yi])))
+            for k in range(3 if hm[ui, yi] else 2):
+                xc = xf + k * lat_dir
+                if not (0 <= xc < X):
+                    continue
+                if slope_den == 2:
+                    zc_list = [ui - (xc >> 1)] if sign_mode > 0 else [ui - ((X - 1 - xc) // 2)]
+                else:
+                    zc_list = [(2 * ui - xc) if sign_mode > 0 else (2 * ui - (X - 1) + xc),
+                               (2 * ui + 1 - xc) if sign_mode > 0 else (2 * ui + 1 - (X - 1) + xc)]
+                for zc in zc_list:
+                    if 0 <= zc < Z and safe_z[zc, yi, xc]:
+                        if lat_det_pad1[zc, yi, xc]:
+                            continue
+                        if (arr_oth is not None and arr_oth[zc, yi, xc] > 0) or (arr_pha is not None and arr_pha[zc, yi, xc] > 0):
+                            continue
+                        if arr_out[zc, yi, xc] == 0:
+                            cand_all[zc, yi, xc] = 1
+    return cand_all
+
+
+def _apply_nonfusing_components_fast(arr_out, grafted, aux_mask, cand_mask,
+                                     sheet_med_active, lat_det, sheet_flr_active, sup_det,
+                                     arr_oth, arr_pha, b1_mode="noninc", max_comp_vox=400):
+    """O(1)-sliced component non-fusion & Betti gate via ndimage.find_objects."""
+    cm = (cand_mask > 0) & (arr_out == 0)
+    if arr_oth is not None and arr_oth.shape == arr_out.shape:
+        cm &= (arr_oth == 0)
+    if arr_pha is not None and arr_pha.shape == arr_out.shape:
+        cm &= (arr_pha == 0)
+    if not np.any(cm):
+        return 0, 0
+
+    Z, Y, X = arr_out.shape
+    s3 = np.ones((3, 3, 3), dtype=bool)
+    lbl, nc = label(cm, return_num=True, connectivity=3)
+    objs = ndimage.find_objects(lbl)
+    n_acc, n_blk = 0, 0
+    for cid, slc in enumerate(objs, start=1):
+        if slc is None:
+            continue
+        comp_t = (lbl[slc] == cid)
+        nv = int(np.sum(comp_t))
+        if nv == 0 or (max_comp_vox is not None and nv > max_comp_vox):
+            continue
+        pad = 4 if nv <= 25 else 7
+        z0, z1 = max(0, slc[0].start - pad), min(Z, slc[0].stop + pad)
+        y0, y1 = max(0, slc[1].start - pad), min(Y, slc[1].stop + pad)
+        x0, x1 = max(0, slc[2].start - pad), min(X, slc[2].stop + pad)
+
+        c_sub = (lbl[z0:z1, y0:y1, x0:x1] == cid)
+        d_sub = ndimage.binary_dilation(c_sub, structure=s3, iterations=1)
+        fuses_lat = np.any(d_sub & sheet_med_active[z0:z1, y0:y1, x0:x1]) and np.any(d_sub & lat_det[z0:z1, y0:y1, x0:x1])
+        fuses_sup = np.any(d_sub & sheet_flr_active[z0:z1, y0:y1, x0:x1]) and np.any(d_sub & sup_det[z0:z1, y0:y1, x0:x1])
+        if fuses_lat or fuses_sup:
+            n_blk += 1
+            continue
+
+        if b1_mode in ("drop", "noninc"):
+            c_pre = (arr_out[z0:z1, y0:y1, x0:x1] > 0)
+            c_aft = c_pre | c_sub
+            _, b1_pre, b2_pre, _ = compute_betti_3d_exact(c_pre)
+            _, b1_aft, b2_aft, _ = compute_betti_3d_exact(c_aft)
+            if b1_mode == "drop" and not (b1_aft < b1_pre and b2_aft <= b2_pre):
+                continue
+            if b1_mode == "noninc" and not (b1_aft <= b1_pre and b2_aft <= b2_pre):
+                continue
+
+        arr_out[slc][comp_t] = 1; grafted[slc][comp_t] = 1
+        if aux_mask is not None:
+            aux_mask[slc][comp_t] = 1
+        n_acc += 1
+    return n_acc, n_blk
+
+
+def reinforce_thin_1vox_walls(arr_out, grafted, med_aux, sheet_med_active, med_min, lat_det_pad1, arr_oth, arr_pha):
+    """Non-leaky thin-wall reinforcement to 3 voxels (1.5 mm) on the medial side first."""
+    Z, Y, X = arr_out.shape
+    lat_dir = 1 if med_min else -1
+
+    thk_x   = np.sum(arr_out > 0, axis=2)
+    thk_med = np.sum(sheet_med_active, axis=2)
+    sil_2d  = ndimage.binary_fill_holes(thk_x >= 1)
+    if not np.any(sil_2d):
+        return 0
+
+    selem = np.ones((3, 3), dtype=bool)
+    interior_2d = ndimage.binary_erosion(sil_2d, structure=selem, iterations=1)
+    near_graft  = ndimage.binary_dilation(np.any((grafted > 0) | (med_aux > 0), axis=2), structure=selem, iterations=4)
+
+    enc_1     = (ndimage.binary_fill_holes(thk_x >= 2) & (thk_x == 1)) if np.any(thk_x >= 2) else np.zeros((Z, Y), dtype=bool)
+    thin_full = enc_1 | (interior_2d & (thk_x == 1)) | (interior_2d & (thk_x == 2) & near_graft)
+    thin_med  = interior_2d & (thk_med >= 1) & (thk_med <= 2) & near_graft
+    thin_any  = thin_full | thin_med
+    if not np.any(thin_any):
+        return 0
+
+    added = 0
+    for zi, yi in zip(*np.where(thin_any)):
+        use_med = bool(thin_med[zi, yi] and not thin_full[zi, yi])
+        xs = np.where(sheet_med_active[zi, yi, :])[0] if use_med else np.where(arr_out[zi, yi, :] > 0)[0]
+        if len(xs) == 0 or len(xs) >= 3:
+            continue
+        x_med = int(xs.min()) if med_min else int(xs.max())
+        x_lat = int(xs.max()) if med_min else int(xs.min())
+        target_add = 3 - len(xs)
+        cur_added = 0
+        for x_try, chk_lat in ((x_med - lat_dir, False), (x_med - 2 * lat_dir, False), (x_lat + lat_dir, True)):
+            if cur_added >= target_add:
+                break
+            if not (0 <= x_try < X) or arr_out[zi, yi, x_try] > 0:
+                continue
+            if (arr_oth is not None and arr_oth[zi, yi, x_try] > 0) or (arr_pha is not None and arr_pha[zi, yi, x_try] > 0):
+                continue
+            if chk_lat and lat_det_pad1 is not None and lat_det_pad1[zi, yi, x_try]:
+                continue
+            arr_out[zi, yi, x_try] = 1
+            grafted[zi, yi, x_try] = 1
+            med_aux[zi, yi, x_try] = 1
+            added += 1
+            cur_added += 1
+    return added
 
 
 def repair_anterior_valve_bites(arr_out, grafted_mask, arr_pharynx, arr_other_cav,
@@ -1296,7 +2010,6 @@ def repair_anterior_valve_bites(arr_out, grafted_mask, arr_pharynx, arr_other_ca
         if not oa:
             continue
 
-        # Tier 1: Classic vertical overhang bite | Tier 2: Slope-invariant deep concave valve collapse
         overhang_pass = (d_mm >= MIN_VALVE_DEPTH_MM and lp >= MIN_VALVE_LOW_PROM_MM and
                          hp >= MIN_VALVE_HIGH_PROM_MM and tilt <= MAX_VALVE_CHORD_TILT)
         sloped_pass = (d_mm >= SLOPED_VALVE_MIN_DEPTH_MM and lp >= SLOPED_VALVE_MIN_LOW_PROM_MM and
@@ -1320,7 +2033,7 @@ def repair_anterior_valve_bites(arr_out, grafted_mask, arr_pharynx, arr_other_ca
         _, nnr = ndimage.distance_transform_edt(~vr, return_indices=True)
         ixc, ixh = ndimage.gaussian_filter(rxc[nnr[0], nnr[1]], sigma=1.5), ndimage.gaussian_filter(rxh[nnr[0], nnr[1]], sigma=1.5)
         wrote = False
-        for zi, yi in zip(*np.where(vm | (ndimage.binary_dilation(vm, structure=selem, iterations=1) & (~vm) & vr))):
+        for zi, yi in zip(*np.where(vm | (ndimage.binary_dilation(vm, structure=selem, iterations=2) & (~vm) & vr))):
             xc, xh = int(np.clip(round(float(ixc[zi, yi])), 0, X - 1)), int(np.clip(round(float(ixh[zi, yi])), 1, 3))
             if _write_slab_avoiding_neighbors(arr_out, grafted_mask, vm3, zi, yi, xc - xh, xc + xh + 1, med_is_min, arr_other_cav, arr_pharynx, 4):
                 wrote = True
@@ -1330,44 +2043,42 @@ def repair_anterior_valve_bites(arr_out, grafted_mask, arr_pharynx, arr_other_ca
     return vm3, vm2, meta
 
 
-def enforce_no_holes_in_patches(arr_out, grafted_mask, X_sep, med_is_min, medial_corridor_3d, weld_reach_3d,
-                                arr_other_cav, arr_pharynx, subject_id, domain, verbose=False):
+def enforce_no_holes_in_patches(arr_out, grafted_mask, med_aux, x_env, med_min, sheet_med_active,
+                                lat_det, lat_det_pad1, arr_other_cav, arr_pharynx):
+    """Plugs tiny donut pinholes inside grafted patches without ever fusing to lat_det."""
     if not np.any(grafted_mask > 0):
         return 0
     Z, Y, X = arr_out.shape
     selem = np.ones((3, 3), dtype=bool)
     n_plug = 0
-    for proj in (np.any(arr_out > 0, axis=2), np.any((arr_out > 0) & medial_corridor_3d, axis=2)):
+    for proj in (np.any(arr_out > 0, axis=2), np.any(sheet_med_active, axis=2)):
         g_yz = np.any(grafted_mask > 0, axis=2)
-        h2d, nh = count_2d_enclosed_holes(proj, False, 1, 2000)
+        h2d, nh = count_2d_enclosed_holes(proj, False, 1, 1200)
         if nh == 0:
             continue
         lh, nc = label(h2d, return_num=True, connectivity=2)
         for cid in range(1, nc + 1):
             hm = (lh == cid)
             bdr = ndimage.binary_dilation(hm, structure=selem, iterations=1) & (~hm) & proj
-            if int(np.sum(bdr)) == 0 or float(np.mean(g_yz[bdr])) < 0.15:
+            if int(np.sum(bdr)) == 0 or float(np.mean(g_yz[bdr])) < 0.20:
                 continue
             rx, vr = np.zeros((Z, Y), dtype=np.float32), np.zeros((Z, Y), dtype=bool)
             for zi, yi in zip(*np.where(bdr)):
-                xv = np.where((arr_out[zi, yi, :] > 0) & weld_reach_3d[zi, yi, :])[0]
-                if len(xv) == 0:
-                    xv = np.where(arr_out[zi, yi, :] > 0)[0]
+                xv = np.where(sheet_med_active[zi, yi, :])[0]
                 if len(xv):
-                    xe = xv[0] if med_is_min else xv[-1]
-                    rx[zi, yi], vr[zi, yi] = float(np.median(xv[xv <= xe + 2] if med_is_min else xv[xv >= xe - 2])), True
-            if np.any(vr):
-                _, nn_r = ndimage.distance_transform_edt(~vr, return_indices=True)
-                ix = ndimage.gaussian_filter(rx[nn_r[0], nn_r[1]], sigma=1.0)
-            else:
-                ix = X_sep
-            wrote = False
+                    rx[zi, yi], vr[zi, yi] = float(xv.min() if med_min else xv.max()), True
+            if int(np.sum(vr)) < 3:
+                continue
+            _, nn_r = ndimage.distance_transform_edt(~vr, return_indices=True)
+            ix_face = ndimage.gaussian_filter(rx[nn_r[0], nn_r[1]], sigma=1.0)
+            cand_pat = np.zeros_like(arr_out, dtype=np.uint8)
             for zi, yi in zip(*np.where(hm | bdr)):
-                xc = int(np.clip(round(float(ix[zi, yi])), 0, X - 1))
-                if _write_slab_avoiding_neighbors(arr_out, grafted_mask, None, zi, yi, xc - 1, xc + 2, med_is_min, arr_other_cav, arr_pharynx, 4):
-                    wrote = True
-            if wrote:
-                n_plug += 1
+                _stage_flush_medial_slab(cand_pat, arr_out, zi, yi, ix_face[zi, yi], 2, med_min, arr_other_cav, arr_pharynx, lat_det_pad1, None, 2)
+            if np.any(cand_pat > 0):
+                no_fuse, dB1, _ = _eval_cand_patch_topology(arr_out, cand_pat, lat_det, pad=6)
+                if no_fuse and dB1 <= 0:
+                    arr_out[cand_pat > 0] = 1; grafted_mask[cand_pat > 0] = 1; med_aux[cand_pat > 0] = 1
+                    n_plug += 1
     return n_plug
 
 
@@ -1376,153 +2087,121 @@ def repair_perforations_and_bites(arr_raw, arr_pharynx, arr_other_cav, spacing, 
         seal_cfg = SEAL_CFG
     arr_out = np.copy(arr_raw)
     grafted = np.zeros_like(arr_raw, dtype=np.uint8)
+    med_aux = np.zeros_like(arr_raw, dtype=np.uint8)
+    flr_aux = np.zeros_like(arr_raw, dtype=np.uint8)
     cho_m, roof_m3, valv_m3, bub_m3 = [np.zeros_like(arr_raw, dtype=np.uint8) for _ in range(4)]
     roof_m2, valv_m2 = np.zeros(arr_raw.shape[:2], dtype=bool), np.zeros(arr_raw.shape[:2], dtype=bool)
     n_yz = n_xy = n_diag = n_don = 0
     cho_app, cut_info = False, None
-    r_meta = {"n_bites": 0, "area_mm2": 0.0, "max_depth_mm": 0.0, "max_mouth_mm": 0.0, "sup_cut_vox": -1}
+    r_meta = {"n_bites": 0, "area_mm2": 0.0, "max_depth_mm": 0.0, "max_mouth_mm": 0.0, "sup_cut_vox": SHEET_PEEL_MAX_VOX}
     v_meta = {"n_bites": 0, "area_mm2": 0.0, "max_depth_mm": 0.0}
     verbose = subject_id in VERBOSE_AUDIT_SUBJECTS
     if np.max(arr_raw) == 0:
         return (arr_out, grafted, cho_m, roof_m3, valv_m3, bub_m3, roof_m2, valv_m2, 0, 0, 0, 0, False, r_meta, v_meta, None)
 
-    selem = np.ones((3, 3), dtype=bool)
-    ov_i, cw_px, wld_r, m_br, h_thk = int(seal_cfg["overlap_iters"]), float(seal_cfg["collar_width_px"]), float(seal_cfg["weld_lat_reach_vox"]), int(seal_cfg["max_bridge_vox"]), int(seal_cfg["patch_half_thick"])
+    ov_i = int(seal_cfg["overlap_iters"])
+    m_br = int(seal_cfg["max_bridge_vox"])
 
     if domain in ("left", "right"):
+        # Pass 0: Flat Choanal Backstop
         if ENABLE_FLAT_CHOANA_SEAL:
             cho_m, cho_app = repair_flat_choana_backstop(arr_out, arr_raw, arr_pharynx, arr_other_cav, subject_id, domain, 3, verbose)
             grafted = np.maximum(grafted, cho_m)
 
-        X_sep, med_min = fit_septal_reference_surface(arr_out, domain)
-        d_cut = detect_septal_offset_cut_depth(arr_out, X_sep, med_min, 3, 8)
-        xg = np.arange(arr_raw.shape[2], dtype=np.float32)[None, None, :]
-        d_grid = (xg - X_sep[:, :, None]) if med_min else (X_sep[:, :, None] - xg)
-        med_corr = (d_grid >= -3.0) & (d_grid <= float(d_cut))
-        sep_band = (d_grid >= -2.5) & (d_grid <= 3.0)
-        wld_band = (d_grid >= -3.5) & (d_grid <= wld_r)
-        zo = np.where(arr_out > 0)[0]
-        z0, z1 = int(np.min(zo)), int(np.max(zo))
-        zf_end = max(z0 + 4, z0 + int((z1 - z0) * 0.14))
-        fl_band = np.zeros_like(arr_raw, dtype=bool); fl_band[z0:zf_end, :, :] = True
-        h_corr = med_corr | fl_band
-        cut_info = {"d_cut": d_cut, "medial_is_min_x": med_min, "X_septum_map": X_sep, "medial_corridor_3d": med_corr, "hinge_corridor_3d": h_corr}
+        # Recessed-ray-immune first-layer sheets & detached turbinate barriers
+        sheet_med, lat_det, x_env, med_min = extract_medial_sheet_and_detached(arr_out, domain, w_sheet=SHEET_PEEL_MAX_VOX)
+        sheet_flr, sup_det, z_env          = extract_floor_sheet_and_detached(arr_out, w_floor=SHEET_PEEL_MAX_VOX)
+        s3 = np.ones((3, 3, 3), dtype=bool)
+        lat_det_pad1 = ndimage.binary_dilation(lat_det, structure=s3, iterations=1) & (arr_raw == 0)
+        sup_det_pad1 = ndimage.binary_dilation(sup_det, structure=s3, iterations=1) & (arr_raw == 0)
 
-        # Pass 1: Dual-Silhouette YZ Septal Perforations (100% patient-intrinsic enclosed holes)
-        pf_yz = np.any(arr_out > 0, axis=2); hf_yz, _ = count_2d_enclosed_holes(pf_yz, True, 4, 15000)
-        pm_yz = np.any((arr_out > 0) & med_corr, axis=2); hm_yz, _ = count_2d_enclosed_holes(pm_yz, True, 4, 12000)
-        asb, awb = (arr_out > 0) & sep_band, (arr_out > 0) & wld_band
-        for hmap, refp in ((hf_yz, pf_yz), (hm_yz & (~hf_yz), pm_yz)):
-            if not np.any(hmap):
-                continue
-            lh, nh = label(hmap, return_num=True, connectivity=2)
-            for hid in range(1, nh + 1):
-                hm = (lh == hid); hz, hy = np.where(hm)
-                rim = ndimage.binary_dilation(hm, structure=selem, iterations=2) & (~hm) & refp
-                if int(np.sum(rim)) < 6:
-                    continue
-                rz, ry = np.where(rim)
-                if not (np.any(rz < np.mean(hz)) and np.any(rz > np.mean(hz)) and np.any(ry < np.mean(hy)) and np.any(ry > np.mean(hy))):
-                    continue
-                rdc, vc = np.zeros_like(refp, dtype=np.float32), np.zeros_like(refp, dtype=bool)
-                rdw, vw, nrx = np.zeros_like(refp, dtype=np.float32), np.zeros_like(refp, dtype=bool), np.full(refp.shape, np.nan, dtype=np.float32)
-                for zi, yi in zip(rz, ry):
-                    xs = np.where(asb[zi, yi, :])[0]
-                    if len(xs):
-                        xe = xs[0] if med_min else xs[-1]
-                        xm = float(np.median(xs[xs <= xe + 2] if med_min else xs[xs >= xe - 2]))
-                        rdc[zi, yi], vc[zi, yi] = ((xm - float(X_sep[zi, yi])) if med_min else (float(X_sep[zi, yi]) - xm)), True
-                    xw = np.where(awb[zi, yi, :])[0]
-                    if len(xw):
-                        xe = xw[0] if med_min else xw[-1]
-                        xm = float(np.median(xw[xw <= xe + 2] if med_min else xw[xw >= xe - 2]))
-                        rdw[zi, yi], vw[zi, yi], nrx[zi, yi] = ((xm - float(X_sep[zi, yi])) if med_min else (float(X_sep[zi, yi]) - xm)), True, xm
-                if int(np.sum(vc)) < 4:
-                    continue
-                _, nnc = ndimage.distance_transform_edt(~vc, return_indices=True)
-                dc = np.clip(ndimage.gaussian_filter(rdc[nnc[0], nnc[1]], sigma=1.8), -1.5, 2.0)
-                if int(np.sum(vw)) >= 4:
-                    _, nnw = ndimage.distance_transform_edt(~vw, return_indices=True)
-                    dw = np.clip(ndimage.gaussian_filter(rdw[nnw[0], nnw[1]], sigma=1.2), -3.0, wld_r - 0.5)
-                else:
-                    dw = dc
-                cw = np.clip(1.0 - (ndimage.distance_transform_edt(hm) / max(cw_px, 1.0)), 0.0, 1.0)
-                ix = (X_sep + (1.0 - cw) * dc + cw * dw) if med_min else (X_sep - ((1.0 - cw) * dc + cw * dw))
-                ov_r = ndimage.binary_dilation(hm, structure=selem, iterations=ov_i) & (~hm) & vw
-                wrote = False
-                for zi, yi in zip(*np.where(hm | ov_r)):
-                    xc = int(np.clip(round(float(ix[zi, yi])), 0, arr_raw.shape[2] - 1))
-                    x0, x1 = max(0, xc - h_thk), min(arr_raw.shape[2], xc + h_thk + 1)
-                    if ov_r[zi, yi] and not np.isnan(nrx[zi, yi]) and abs(int(round(float(nrx[zi, yi]))) - xc) <= m_br:
-                        xn = int(round(float(nrx[zi, yi])))
-                        x0, x1 = max(0, min(x0, xn)), min(arr_raw.shape[2], max(x1, xn + 1))
-                    if _write_slab_avoiding_neighbors(arr_out, grafted, None, zi, yi, x0, x1, med_min, arr_other_cav, arr_pharynx, 4):
-                        wrote = True
-                if wrote:
-                    n_yz += 1
-
-        # Pass 2: Bottom-14% XY Floor
-        f_slab = arr_out[z0:zf_end, :, :]; pf_xy = np.any(f_slab > 0, axis=0)
-        h_xy, _ = count_2d_enclosed_holes(pf_xy, True, 4, 1200)
-        if np.any(h_xy):
-            lf, nf = label(h_xy, return_num=True, connectivity=2)
-            for fid in range(1, nf + 1):
-                fm = (lf == fid)
-                rf = ndimage.binary_dilation(fm, structure=selem, iterations=2) & (~fm) & pf_xy
-                if int(np.sum(rf)) < 6:
-                    continue
-                ry, rx = np.where(rf); hy, hx = np.where(fm)
-                if not (np.any(ry < np.mean(hy)) and np.any(ry > np.mean(hy)) and np.any(rx < np.mean(hx)) and np.any(rx > np.mean(hx))):
-                    continue
-                rz_m, vrf = np.zeros_like(pf_xy, dtype=np.float32), np.zeros_like(pf_xy, dtype=bool)
-                for yi, xi in zip(ry, rx):
-                    zv = np.where(f_slab[:, yi, xi] > 0)[0]
-                    if len(zv):
-                        rz_m[yi, xi], vrf[yi, xi] = z0 + float(np.median(zv[zv <= zv[0] + 3])), True
-                if int(np.sum(vrf)) < 4:
-                    continue
-                _, nnf = ndimage.distance_transform_edt(~vrf, return_indices=True)
-                iz_m = ndimage.gaussian_filter(rz_m[nnf[0], nnf[1]], sigma=1.5)
-                for yi, xi in zip(*np.where(fm | (ndimage.binary_dilation(fm, structure=selem, iterations=ov_i) & (~fm) & vrf))):
-                    zc = int(np.clip(round(float(iz_m[yi, xi])), z0, zf_end - 1))
-                    for zc_i in range(max(z0, zc - h_thk), min(zf_end, zc + h_thk + 1)):
-                        if (arr_other_cav is not None and arr_other_cav[zc_i, yi, xi] > 0) or (arr_pharynx is not None and arr_pharynx[zc_i, yi, xi] > 0):
-                            continue
-                        arr_out[zc_i, yi, xi] = 1; grafted[zc_i, yi, xi] = 1
-                n_xy += 1
-
-        # Pass 3: +/-45° Hinge Shear
-        n_diag += repair_oblique_45_hinge_pass(arr_out, grafted, h_corr, arr_other_cav, arr_pharynx, +1, seal_cfg, subject_id, domain, verbose)
-        n_diag += repair_oblique_45_hinge_pass(arr_out, grafted, h_corr, arr_other_cav, arr_pharynx, -1, seal_cfg, subject_id, domain, verbose)
-
-        # Passes 4A & 4B: Superior Roof & Anterior Valve/Vestibule Bites (100% patient-intrinsic)
+        # Pass 4A FIRST: Flush medial-face dorsal fjord & roof cap (converts open dorsal fjords into closed contours)
         if ENABLE_ROOF_BITE_REPAIR:
-            roof_m3, roof_m2, r_meta = repair_superior_roof_bites(arr_out, grafted, X_sep, med_min, d_grid, arr_other_cav, arr_pharynx, spacing, subject_id, domain, verbose)
-        if ENABLE_VALVE_BITE_REPAIR:
-            valv_m3, valv_m2, v_meta = repair_anterior_valve_bites(arr_out, grafted, arr_pharynx, arr_other_cav, med_min, spacing, subject_id, domain, verbose)
+            roof_m3, roof_m2, r_meta = repair_superior_roof_bites(
+                arr_out, grafted, med_aux, x_env, med_min, sheet_med, lat_det, lat_det_pad1,
+                arr_other_cav, arr_pharynx, spacing, ov_i=ov_i, m_br=m_br
+            )
+        sheet_med_active = sheet_med | (med_aux > 0)
 
-        # Pass 5: Seam-Only Closing + Inter-Domain Guardrails + Anti-Donut Plug
+        # Pass 1B FIRST (Isolated Medial Sheet -> flat septal plates + narrow-gap sieve rescue, zero thimble!)
+        n_yz += repair_yz_septal_flush(
+            arr_out, grafted, med_aux, arr_raw, sheet_med_active, lat_det, lat_det_pad1, x_env, med_min,
+            arr_other_cav, arr_pharynx, is_sheet_pass=True, ov_i=ov_i, m_br=m_br, bridge_dorsal_cracks=False
+        )
+        sheet_med_active = sheet_med | (med_aux > 0)
+
+        # Pass 1A SECOND (Full Volume + dorsal cracks -> seals remaining dorsal fjord windows)
+        n_yz += repair_yz_septal_flush(
+            arr_out, grafted, med_aux, arr_raw, sheet_med_active, lat_det, lat_det_pad1, x_env, med_min,
+            arr_other_cav, arr_pharynx, is_sheet_pass=False, ov_i=ov_i, m_br=m_br, bridge_dorsal_cracks=True
+        )
+        sheet_med_active = sheet_med | (med_aux > 0)
+
+        # Pass 2: Sheet-First Underside Inferior-Meatus / Floor Perforations (P020/P058 undersides, P064 clean)
+        n_xy += repair_xy_floor_flush(
+            arr_out, grafted, flr_aux, arr_raw, sheet_flr, sup_det, sup_det_pad1,
+            arr_other_cav, arr_pharynx, ov_i=ov_i
+        )
+        sheet_flr_active = sheet_flr | (flr_aux > 0)
+
+        # Pass 3A: Sheet-Only Oblique Flashlights (±26.6° & ±45° in XY & XZ) gated by active-sheet non-fusion + Δβ₁ < 0
+        for plane in ("xy", "xz"):
+            for slope_den in (2, 1):
+                for sgn in (+1, -1):
+                    cand_ob = _oblique_sheet_candidates(
+                        sheet_med_active, arr_out, med_min, lat_det_pad1, arr_other_cav, arr_pharynx,
+                        plane=plane, slope_den=slope_den, sign_mode=sgn
+                    )
+                    if np.any(cand_ob > 0):
+                        na, _ = _apply_nonfusing_components_fast(
+                            arr_out, grafted, med_aux, cand_ob, sheet_med_active, lat_det,
+                            sheet_flr_active, sup_det, arr_other_cav, arr_pharynx, b1_mode="drop", max_comp_vox=500
+                        )
+                        n_diag += na
+                        if na > 0:
+                            sheet_med_active = sheet_med | (med_aux > 0)
+
+        # Pass 3B: Non-fusing 3D Betti-1 Pinhole Sealer (r=2) checked against active sheets
+        closed_p = ndimage.binary_closing(arr_out > 0, structure=make_spherical_selem(PINHOLE_3D_RADIUS)) & (arr_out == 0)
+        na3, _ = _apply_nonfusing_components_fast(
+            arr_out, grafted, med_aux, closed_p, sheet_med_active, lat_det,
+            sheet_flr_active, sup_det, arr_other_cav, arr_pharynx, b1_mode="drop", max_comp_vox=300
+        )
+        n_yz += na3
+        sheet_med_active = sheet_med | (med_aux > 0)
+
+        # Pass 4B: Anterior Valve / Vestibule Bites
+        if ENABLE_VALVE_BITE_REPAIR:
+            valv_m3, valv_m2, v_meta = repair_anterior_valve_bites(
+                arr_out, grafted, arr_pharynx, arr_other_cav, med_min, spacing, subject_id, domain, verbose
+            )
+
+        # Pass 4C: Non-Leaky Thin-Wall Reinforcement (before Pass 5A so seam weld smooths transitions)
+        reinforce_thin_1vox_walls(arr_out, grafted, med_aux, sheet_med_active, med_min, lat_det_pad1, arr_other_cav, arr_pharynx)
+        sheet_med_active = sheet_med | (med_aux > 0)
+
+        # Pass 5A: Component-Gated Seam Weld (r=2 within 1-vox collar, active-sheet non-fusion + Δβ₁ <= 0)
         if np.any(grafted > 0):
             szz = ndimage.binary_dilation(grafted > 0, iterations=int(seal_cfg["seam_zone_dilate"]))
-            ns = (ndimage.binary_closing(arr_out > 0, structure=make_spherical_selem(int(seal_cfg["seam_close_radius"]))) > 0) & (arr_out == 0) & szz
-            arr_out[ns] = 1; grafted[ns] = 1
-            if np.any(roof_m3 > 0):
-                roof_m3[ns & ndimage.binary_dilation(roof_m3 > 0, iterations=2)] = 1
-            if np.any(valv_m3 > 0):
-                valv_m3[ns & ndimage.binary_dilation(valv_m3 > 0, iterations=2) & (roof_m3 == 0)] = 1
+            seam_c = (ndimage.binary_closing(arr_out > 0, structure=make_spherical_selem(int(seal_cfg["seam_close_radius"]))) > 0) & (arr_out == 0) & szz
+            _apply_nonfusing_components_fast(
+                arr_out, grafted, med_aux, seam_c, sheet_med_active, lat_det,
+                sheet_flr_active, sup_det, arr_other_cav, arr_pharynx, b1_mode="noninc", max_comp_vox=400
+            )
+            sheet_med_active = sheet_med | (med_aux > 0)
+
+        # Inter-domain guardrails + Anti-Donut Plug
         for blk in (arr_pharynx, arr_other_cav):
             if blk is not None and blk.shape == arr_raw.shape:
                 ov = (blk > 0) & (arr_raw == 0)
-                arr_out[ov] = 0; grafted[ov] = 0; cho_m[ov] = 0; roof_m3[ov] = 0; valv_m3[ov] = 0
+                arr_out[ov] = 0; grafted[ov] = 0; med_aux[ov] = 0; flr_aux[ov] = 0
+                cho_m[ov] = 0; roof_m3[ov] = 0; valv_m3[ov] = 0
 
-        n_don = enforce_no_holes_in_patches(arr_out, grafted, X_sep, med_min, med_corr, wld_band, arr_other_cav, arr_pharynx, subject_id, domain, verbose)
-        if n_don > 0:
-            add_d = (ndimage.binary_closing(arr_out > 0, structure=np.ones((3, 3, 3), dtype=bool)) > 0) & (arr_out == 0) & ndimage.binary_dilation(grafted > 0, iterations=1)
-            if arr_pharynx is not None and arr_pharynx.shape == arr_raw.shape:
-                add_d &= (arr_pharynx == 0)
-            if arr_other_cav is not None and arr_other_cav.shape == arr_raw.shape:
-                add_d &= (arr_other_cav == 0)
-            arr_out[add_d] = 1; grafted[add_d] = 1
+        n_don = enforce_no_holes_in_patches(
+            arr_out, grafted, med_aux, x_env, med_min, sheet_med_active,
+            lat_det, lat_det_pad1, arr_other_cav, arr_pharynx
+        )
+        sheet_med_active = sheet_med | (med_aux > 0)
 
         # Pass 6: Strictly Internal 3D Air Bubbles (b2 -> 0, zero exterior ribs)
         if ENABLE_INTERNAL_BUBBLE_FILL:
@@ -1532,6 +2211,14 @@ def repair_perforations_and_bites(arr_raw, arr_pharynx, arr_other_cav, spacing, 
             if arr_other_cav is not None and arr_other_cav.shape == arr_raw.shape:
                 bub &= (arr_other_cav == 0)
             arr_out[bub] = 1; bub_m3[bub] = 1
+
+        cut_info = {
+            "d_cut": SHEET_PEEL_MAX_VOX,
+            "medial_is_min_x": med_min,
+            "X_septum_map": x_env,
+            "medial_corridor_3d": sheet_med_active,
+            "hinge_corridor_3d": sheet_med_active | sheet_flr_active,
+        }
     else:
         arr_out = ndimage.binary_fill_holes(arr_out > 0).astype(np.uint8)
 
@@ -1548,7 +2235,7 @@ diagnostics_rows, audit_2d_snapshots = [], {}
 
 if RUN_STAGE_2_REPAIR:
     print("\n==========================================================================")
-    print(" STAGE 2: PATIENT-INTRINSIC REPAIR & NASAL-CYCLE FEATURE EXTRACTION       ")
+    print(" STAGE 2: V7 SHEET-FIRST REPAIR & NASAL-CYCLE FEATURE EXTRACTION          ")
     print("==========================================================================")
     t_s2 = time.time()
     for idx, p in enumerate(target_patients):
@@ -2084,89 +2771,78 @@ if top_vis:
 
 
 # %%
+# %%
 # +
 # =========================================================================
 # 4A. STAGE 3 COMPUTE: POST-REPAIR CONSENSUS & PHASE-0 TEMPLATE GENERATION
-#     (Retains 02's 0.35 + regional closing & 03's deep-dive Phase-0 physics)
+#     (Thin-wall-safe bounded indicator mesher + Taubin smoothing + Phase-0)
 # =========================================================================
-def sdf_or_binary_mesh_convert(binary_path, output_path, use_sdf=True,
-                               sdf_sigma=TARGET_SDF_SMOOTH_SIGMA_VOX,
-                               remesh_pct=TARGET_REMESH_PCT, remesh_adapt=TARGET_REMESH_ADAPTIVITY):
-    if use_sdf:
-        s_img = sitk.ReadImage(binary_path)
-        arr = (sitk.GetArrayFromImage(s_img) > 0)
-        if np.any(arr):
-            lbl, nc = label(arr, return_num=True, connectivity=3)
-            if nc > 1:
-                sz = np.bincount(lbl.ravel()); sz[0] = 0
-                arr = (lbl == int(np.argmax(sz)))
-            del lbl
 
-            # Tight foreground crop + 8-voxel margin (eliminates double-padding; ~5x smaller array)
-            zs, ys, xs = np.where(arr)
-            z0, z1 = int(zs.min()), int(zs.max())
-            y0, y1 = int(ys.min()), int(ys.max())
-            x0, x1 = int(xs.min()), int(xs.max())
-            del zs, ys, xs
+def sdf_or_binary_mesh_convert(nrrd_path, out_vtk_path, remesh_pct=0.16, adaptivity=0.0,
+                               remesh_adapt=None, use_sdf=True, sdf_sigma=0.60,
+                               iso_level=0.50, taubin_iters=15, pad_vox=2, **kwargs):
+    """
+    Thin-wall-safe, zero-shrink surface reconstruction (replaces unbounded SDF Gaussian blur):
+      1. Smooths the bounded [0, 1] binary indicator (sigma=0.45–0.60 vox when use_sdf=True)
+         and extracts level=0.50 via step_size=1 Marching Cubes:
+           - Even 1-vox (0.5 mm) sheets stay solid (>0.59 at sigma=0.60, >0.73 at sigma=0.45).
+           - 1-vox turbinate bone gaps stay open (<0.41 at sigma=0.60, <0.27 at sigma=0.45).
+           - Flat walls have 0.00 mm shift (exact symmetry around level=0.50).
+      2. Keeps largest watertight component, triangulates/cleans, and applies volume-preserving
+         Taubin smoothing (n_iter=15, pass_band=0.1) to remove stair-stepping without shrinking.
+      3. Applies ShapeWorks hole-filling and isotropic CVT remeshing (remesh_pct, adaptivity).
+    """
+    img = sitk.ReadImage(nrrd_path)
+    arr = (sitk.GetArrayFromImage(img) > 0).astype(np.float32)
+    if not np.any(arr > 0):
+        raise ValueError(f"Empty mask in {nrrd_path}")
 
-            pad_w = 8
-            arr_crop = arr[z0:z1 + 1, y0:y1 + 1, x0:x1 + 1]
-            del arr
-            arr_pad = np.pad(arr_crop, pad_width=pad_w, mode="constant", constant_values=False)
-            del arr_crop
+    adapt_use = float(remesh_adapt if remesh_adapt is not None else adaptivity)
+    sigma_use = float(sdf_sigma) if use_sdf else 0.0
 
-            sp_xyz = s_img.GetSpacing()
-            sp_zyx = (float(sp_xyz[2]), float(sp_xyz[1]), float(sp_xyz[0]))
-            h_half = np.float32(0.5 * float(np.mean(sp_zyx)))
+    pad = max(2, int(pad_vox))
+    arr_pad = np.pad(arr, pad_width=pad, mode="constant", constant_values=0.0)
+    vol_smooth = (
+        ndimage.gaussian_filter(arr_pad, sigma=sigma_use, mode="constant", cval=0.0)
+        if sigma_use > 0.0 else arr_pad
+    )
 
-            # Sequential float32 EDTs (never hold two float64 3D arrays simultaneously)
-            d_in = ndimage.distance_transform_edt(arr_pad, sampling=sp_zyx).astype(np.float32)
-            d_in -= h_half
-            d_out = ndimage.distance_transform_edt(~arr_pad, sampling=sp_zyx).astype(np.float32)
-            d_out -= h_half
-            sdf = np.where(arr_pad, d_in, -d_out)
-            del d_in, d_out, arr_pad
+    verts_zyx, faces, _, _ = measure.marching_cubes(vol_smooth, level=float(iso_level), step_size=1)
 
-            if sdf_sigma > 0.0:
-                sdf = ndimage.gaussian_filter(sdf, sigma=float(sdf_sigma))
+    # Map padded (z, y, x) index coordinates back to physical world (x, y, z) mm
+    ijk = np.column_stack((verts_zyx[:, 2], verts_zyx[:, 1], verts_zyx[:, 0])).astype(np.float64) - float(pad)
+    org = np.array(img.GetOrigin(), dtype=np.float64)
+    spc = np.array(img.GetSpacing(), dtype=np.float64)
+    dr  = np.array(img.GetDirection(), dtype=np.float64).reshape(3, 3)
+    verts_phys = org + (ijk * spc) @ dr.T
 
-            org = np.array(s_img.GetOrigin(), dtype=np.float64)
-            dr = np.array(s_img.GetDirection(), dtype=np.float64).reshape(3, 3)
-            idx_shift_xyz = np.array([x0 - pad_w, y0 - pad_w, z0 - pad_w], dtype=np.float64)
-            new_org = org + dr @ (idx_shift_xyz * np.array(sp_xyz, dtype=np.float64))
+    # Swapping (z, y, x) -> (x, y, z) reverses winding (det = -1); flip back for outward normals
+    if np.linalg.det(dr) > 0.0:
+        faces = faces[:, [0, 2, 1]]
 
-            sdf_im = sitk.GetImageFromArray(sdf)
-            del sdf
-            sdf_im.SetSpacing(sp_xyz)
-            sdf_im.SetDirection(s_img.GetDirection())
-            sdf_im.SetOrigin(tuple(new_org))
+    pv_faces = np.hstack([np.full((len(faces), 1), 3, dtype=np.int64), faces.astype(np.int64)])
+    pv_mesh = pv.PolyData(verts_phys, pv_faces)
+    try:
+        pv_mesh = pv_mesh.extract_largest()
+    except AttributeError:
+        pv_mesh = pv_mesh.connectivity("largest")
+    pv_mesh = pv_mesh.triangulate().clean()
 
-            tmp_sdf = output_path + ".tmp_sdf.nrrd"
-            sitk.WriteImage(sdf_im, tmp_sdf)
-            del sdf_im, s_img
+    if int(taubin_iters) > 0:
+        try:
+            pv_mesh = pv_mesh.smooth_taubin(n_iter=int(taubin_iters), pass_band=0.1, normalize_coordinates=True)
+        except AttributeError:
+            pv_mesh = pv_mesh.smooth(n_iter=int(taubin_iters), relaxation_factor=0.05)
 
-            try:
-                sw_im = sw.Image(tmp_sdf)
-                mesh = sw_im.toMesh(0.0)
-                del sw_im
-                mesh.smoothSinc(iterations=10, passband=0.1)
-                mesh.remeshPercent(percentage=float(remesh_pct), adaptivity=float(remesh_adapt))
-                mesh.write(output_path)
-                del mesh
-            finally:
-                if os.path.exists(tmp_sdf):
-                    os.remove(tmp_sdf)
-            gc.collect()
-            return output_path
+    pv_mesh.compute_normals(consistent_normals=True, auto_orient_normals=True, inplace=True)
+    pv_mesh.save(out_vtk_path, binary=False)
 
-    img = sw.Image(binary_path); img.isolate(); img.pad(40, 0.0)
-    mesh = img.toMesh(0.5); del img
-    mesh.smoothSinc(iterations=30, passband=0.1)
-    mesh.remeshPercent(percentage=float(remesh_pct), adaptivity=float(remesh_adapt))
-    mesh.write(output_path)
-    del mesh
-    gc.collect()
-    return output_path
+    sw_mesh = sw.Mesh(out_vtk_path)
+    sw_mesh.fillHoles()
+    if remesh_pct is not None and float(remesh_pct) < 0.999:
+        sw_mesh.remeshPercent(percentage=float(remesh_pct), adaptivity=adapt_use)
+    sw_mesh.write(out_vtk_path)
+    return sw_mesh
 
 
 def quick_vtk_topology_metrics(vtk_path):
@@ -2260,7 +2936,13 @@ if RUN_STAGE_3_PHASE0:
         min_clr = int(min(np.min(zi), c_arr.shape[0] - 1 - np.max(zi), np.min(yi), c_arr.shape[1] - 1 - np.max(yi), np.min(xi), c_arr.shape[2] - 1 - np.max(xi))) if len(zi) else 0
 
         out_vtk = os.path.join(OPT_DIR, f"consensus_scaffold_{dom}.vtk")
-        sdf_or_binary_mesh_convert(out_nrrd, out_vtk, use_sdf=USE_SDF_MESH_FOR_PHASE0)
+        sdf_or_binary_mesh_convert(
+            out_nrrd, out_vtk,
+            use_sdf=USE_SDF_MESH_FOR_PHASE0,
+            sdf_sigma=TARGET_SDF_SMOOTH_SIGMA_VOX,
+            remesh_pct=TARGET_REMESH_PCT,
+            adaptivity=TARGET_REMESH_ADAPTIVITY,
+        )
         g_val, med_e, s120, n_v = quick_vtk_topology_metrics(out_vtk)
         clearance_rows.append({"Domain": dom, "Clearance_Vox": min_clr, "Verts": n_v, "Genus": g_val, "MedEdge_mm": med_e, "Sharp120": s120})
         orig_rel.append(os.path.relpath(out_nrrd, OPT_DIR).replace("\\", "/"))
@@ -2302,6 +2984,44 @@ if RUN_STAGE_3_PHASE0:
         print(f"  [SUCCESS] Repaired Phase-0 particles generated in: {TEMPLATE_DIR}")
 else:
     print("\n--- STAGE 3 COMPUTE SKIPPED (Using existing Phase-0 scaffold & particles) ---")
+
+# %%
+# %%
+# 5-SECOND VERIFICATION: ACTUAL STAGE-4 VTK MESH FOR P052 RIGHT (ZERO OVERWRITES)
+im_raw = sitk.ReadImage(os.path.join(INPUT_DIR, "P052_right.nrrd"))
+raw_a  = (sitk.GetArrayFromImage(im_raw) > 0).astype(np.uint8)
+pha_a  = (sitk.GetArrayFromImage(sitk.ReadImage(os.path.join(INPUT_DIR, "P052_pharynx.nrrd"))) > 0).astype(np.uint8)
+oth_a  = (sitk.GetArrayFromImage(sitk.ReadImage(os.path.join(INPUT_DIR, "P052_left.nrrd"))) > 0).astype(np.uint8)
+
+rep_new = repair_perforations_and_bites(raw_a, pha_a, oth_a, im_raw.GetSpacing(), "P052", "right", SEAL_CFG)[0]
+tmp_nrrd = os.path.join(MASTER_AUDIT_DIR, "P052_right_repaired_test.nrrd")
+tmp_vtk  = os.path.join(MASTER_AUDIT_DIR, "P052_right_target_test.vtk")
+ri = sitk.GetImageFromArray(rep_new); ri.CopyInformation(im_raw); sitk.WriteImage(ri, tmp_nrrd)
+
+sdf_or_binary_mesh_convert(tmp_nrrd, tmp_vtk, remesh_pct=TARGET_REMESH_PCT, adaptivity=TARGET_REMESH_ADAPTIVITY)
+
+m = pv.read(tmp_vtk).triangulate()
+be = m.extract_feature_edges(boundary_edges=True, non_manifold_edges=False, feature_edges=False, manifold_edges=False)
+n_edges = m.extract_all_edges().n_cells
+chi = m.n_points - n_edges + m.n_cells
+genus = int(round((2 - chi) / 2)) if be.n_cells == 0 else -1
+print(f"TEST STAGE-4 VTK (P052 Right) | Pts={m.n_points} | Faces={m.n_cells} | BoundaryEdges={be.n_cells} | Euler={chi} | Genus={genus}")
+
+pts = m.points
+tri = m.faces.reshape(-1, 4)[:, 1:4]
+fig = go.Figure(go.Mesh3d(
+    x=pts[:, 0], y=pts[:, 1], z=pts[:, 2], i=tri[:, 0], j=tri[:, 1], k=tri[:, 2],
+    color="#E6B800", opacity=1.0, flatshading=False,
+    lighting=dict(ambient=0.55, diffuse=0.65, specular=0.20, roughness=0.55, fresnel=0.08)
+))
+fig.update_layout(
+    title=f"Actual Stage-4 Target VTK Test: P052 Right (Genus={genus}, BoundaryEdges={be.n_cells})",
+    height=560, margin=dict(l=10, r=10, t=45, b=10),
+    scene=dict(aspectmode="data", camera=dict(eye=dict(x=1.55, y=-0.15, z=0.08)))
+)
+out_html = os.path.join(MASTER_AUDIT_DIR, "P052_stage4_vtk_test.html")
+fig.write_html(out_html, include_plotlyjs="cdn")
+print(f"  -> Saved Stage-4 VTK Preview: {out_html}")
 
 
 # %%
@@ -3624,6 +4344,360 @@ fig.show(config={"displayModeBar": True, "scrollZoom": True})
 print(f"  -> Saved unified opaque 3D view: {out_html}")
 
 # %%
+# %%
+# =========================================================================
+# READ-ONLY DIAGNOSTIC AUDIT: TRUE PERFORATIONS vs. CLIPPED CONCAVITIES
+# (Modifies ZERO files on disk; evaluates every candidate patch across N=73)
+# =========================================================================
+import os
+import time
+import numpy as np
+import pandas as pd
+import SimpleITK as sitk
+from scipy import ndimage
+from skimage.measure import label
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+AUDIT_PAD_VOX = 14
+SELEM_2D = np.ones((3, 3), dtype=bool)
+SELEM_3D_WELD = np.ones((3, 3, 3), dtype=bool)
+
+
+def _eval_patch_topology_delta(base_arr, patch_mask, arr_other, arr_pha, pad=AUDIT_PAD_VOX):
+    """
+    Fast local 3D Betti audit on a padded crop around one candidate patch:
+      - Tests both raw patch and 1-voxel seam-welded patch (prevents rejecting
+        true perforations whose rim has a 1-voxel diagonal leak before Pass 5).
+      - Measures exact new internal void volume (Trapped_Bubble_vox) that Pass 6 would fill.
+    """
+    zs, ys, xs = np.where(patch_mask > 0)
+    if len(zs) == 0:
+        return 0, 0, 0, 0
+    Z, Y, X = base_arr.shape
+    z0, z1 = max(0, int(zs.min()) - pad), min(Z, int(zs.max()) + pad + 1)
+    y0, y1 = max(0, int(ys.min()) - pad), min(Y, int(ys.max()) + pad + 1)
+    x0, x1 = max(0, int(xs.min()) - pad), min(X, int(xs.max()) + pad + 1)
+
+    c_pre = (base_arr[z0:z1, y0:y1, x0:x1] > 0)
+    c_pat = (patch_mask[z0:z1, y0:y1, x0:x1] > 0)
+    c_aft = c_pre | c_pat
+
+    # 1-voxel seam-only weld strictly on patch border (matches Pass 5 without bloating intact walls)
+    seam_z = ndimage.binary_dilation(c_pat, iterations=1)
+    c_wld = c_aft | (ndimage.binary_closing(c_aft, structure=SELEM_3D_WELD) & (~c_aft) & seam_z)
+    if arr_other is not None:
+        c_wld &= ~(arr_other[z0:z1, y0:y1, x0:x1] > 0)
+    if arr_pha is not None:
+        c_wld &= ~(arr_pha[z0:z1, y0:y1, x0:x1] > 0)
+    c_wld |= c_pre
+
+    _, b1_pre, b2_pre, _ = compute_betti_3d_exact(c_pre)
+    _, b1_raw, b2_raw, _ = compute_betti_3d_exact(c_aft)
+    _, b1_wld, b2_wld, _ = compute_betti_3d_exact(c_wld)
+
+    # New internal bubble voxels trapped by adding this patch (would be filled solid by Pass 6)
+    bub_pre = ndimage.binary_fill_holes(c_pre) & (~c_pre)
+    bub_wld = ndimage.binary_fill_holes(c_wld) & (~c_wld)
+    new_bub_vox = int(np.sum(bub_wld & (~bub_pre)))
+
+    dB1 = min(b1_raw - b1_pre, b1_wld - b1_pre)
+    dB2 = max(b2_raw - b2_pre, b2_wld - b2_pre)
+    return int(dB1), int(dB2), int(np.sum(c_pat)), new_bub_vox
+
+
+def _classify_patch(dB1, dB2, new_bub_vox):
+    if dB1 < 0 and dB2 <= 0 and new_bub_vox == 0:
+        return "TRUE_PERF"
+    if dB1 < 0 and (dB2 > 0 or new_bub_vox > 0):
+        return "MIXED_PERF_PLUS_POCKET"
+    if dB1 >= 0 and (dB2 > 0 or new_bub_vox > 0):
+        return "FALSE_CONCAVITY_POCKET"
+    return "FALSE_NON_TOPO_THICKEN"
+
+
+def audit_stage2_candidates_readonly(subjs):
+    t0 = time.time()
+    ov_i = int(SEAL_CFG["overlap_iters"])
+    cw_px = float(SEAL_CFG["collar_width_px"])
+    wld_r = float(SEAL_CFG["weld_lat_reach_vox"])
+    m_br = int(SEAL_CFG["max_bridge_vox"])
+    h_thk = int(SEAL_CFG["patch_half_thick"])
+
+    rows = []
+    cav_vis_cache = {}  # (sid, dom) -> dict for 3D visual audit
+
+    for sid in subjs:
+        pha_p = os.path.join(INPUT_DIR, f"{sid}_pharynx.nrrd")
+        arr_pha = (sitk.GetArrayFromImage(sitk.ReadImage(pha_p)) > 0).astype(np.uint8) if os.path.exists(pha_p) else None
+
+        for dom in ("right", "left"):
+            orig_p = os.path.join(INPUT_DIR, f"{sid}_{dom}.nrrd")
+            oth_p = os.path.join(INPUT_DIR, f"{sid}_{'left' if dom == 'right' else 'right'}.nrrd")
+            if not os.path.exists(orig_p):
+                continue
+            im = sitk.ReadImage(orig_p)
+            sp = im.GetSpacing()
+            vox_mm3 = float(sp[0] * sp[1] * sp[2])
+            arr_raw = (sitk.GetArrayFromImage(im) > 0).astype(np.uint8)
+            arr_oth = (sitk.GetArrayFromImage(sitk.ReadImage(oth_p)) > 0).astype(np.uint8) if os.path.exists(oth_p) else None
+            if arr_pha is not None and arr_pha.shape != arr_raw.shape:
+                arr_pha_use = None
+            else:
+                arr_pha_use = arr_pha
+            if arr_oth is not None and arr_oth.shape != arr_raw.shape:
+                arr_oth = None
+            if np.max(arr_raw) == 0:
+                continue
+
+            # Start from exact Stage 2 state after Pass 0 (Choanal Backstop)
+            arr_cur = np.copy(arr_raw)
+            if ENABLE_FLAT_CHOANA_SEAL:
+                repair_flat_choana_backstop(arr_cur, arr_raw, arr_pha_use, arr_oth, sid, dom, 3, False)
+
+            X_sep, med_min = fit_septal_reference_surface(arr_cur, dom)
+            d_cut = detect_septal_offset_cut_depth(arr_cur, X_sep, med_min, 3, 8)
+            Z, Y, X = arr_cur.shape
+            xg = np.arange(X, dtype=np.float32)[None, None, :]
+            d_grid = (xg - X_sep[:, :, None]) if med_min else (X_sep[:, :, None] - xg)
+            med_corr = (d_grid >= -3.0) & (d_grid <= float(d_cut))
+            sep_band = (d_grid >= -2.5) & (d_grid <= 3.0)
+            wld_band = (d_grid >= -3.5) & (d_grid <= wld_r)
+            zo = np.where(arr_cur > 0)[0]
+            z0_o, z1_o = int(np.min(zo)), int(np.max(zo))
+            zf_end = max(z0_o + 4, z0_o + int((z1_o - z0_o) * 0.14))
+            fl_band = np.zeros_like(arr_cur, dtype=bool); fl_band[z0_o:zf_end, :, :] = True
+            h_corr = med_corr | fl_band
+
+            # Just behind the cut plane: d in (d_cut, d_cut + 3.0] (detects continuous wall bow)
+            just_behind_2d = np.any((arr_cur > 0) & (d_grid > float(d_cut)) & (d_grid <= float(d_cut) + 3.0), axis=2)
+
+            true_union = np.zeros_like(arr_cur, dtype=np.uint8)
+            false_union = np.zeros_like(arr_cur, dtype=np.uint8)
+            false_vol_total = 0.0
+
+            # --- PASS 1A (Full YZ) & PASS 1B (Medial-Peel-Only YZ) ---
+            pf_yz = np.any(arr_cur > 0, axis=2); hf_yz, _ = count_2d_enclosed_holes(pf_yz, True, 4, 15000)
+            pm_yz = np.any((arr_cur > 0) & med_corr, axis=2); hm_yz, _ = count_2d_enclosed_holes(pm_yz, True, 4, 12000)
+            asb, awb = (arr_cur > 0) & sep_band, (arr_cur > 0) & wld_band
+
+            for pass_lbl, hmap, refp in (("1A_FullYZ", hf_yz, pf_yz), ("1B_MedPeelYZ", hm_yz & (~hf_yz), pm_yz)):
+                if not np.any(hmap):
+                    continue
+                lh, nh = label(hmap, return_num=True, connectivity=2)
+                for hid in range(1, nh + 1):
+                    hm = (lh == hid); hz, hy = np.where(hm)
+                    rim = ndimage.binary_dilation(hm, structure=SELEM_2D, iterations=2) & (~hm) & refp
+                    if int(np.sum(rim)) < 6:
+                        continue
+                    rz, ry = np.where(rim)
+                    if not (np.any(rz < np.mean(hz)) and np.any(rz > np.mean(hz)) and np.any(ry < np.mean(hy)) and np.any(ry > np.mean(hy))):
+                        continue
+                    rdc, vc = np.zeros_like(refp, dtype=np.float32), np.zeros_like(refp, dtype=bool)
+                    rdw, vw, nrx = np.zeros_like(refp, dtype=np.float32), np.zeros_like(refp, dtype=bool), np.full(refp.shape, np.nan, dtype=np.float32)
+                    for zi, yi in zip(rz, ry):
+                        xs_v = np.where(asb[zi, yi, :])[0]
+                        if len(xs_v):
+                            xe = xs_v[0] if med_min else xs_v[-1]
+                            xm = float(np.median(xs_v[xs_v <= xe + 2] if med_min else xs_v[xs_v >= xe - 2]))
+                            rdc[zi, yi], vc[zi, yi] = ((xm - float(X_sep[zi, yi])) if med_min else (float(X_sep[zi, yi]) - xm)), True
+                        xw_v = np.where(awb[zi, yi, :])[0]
+                        if len(xw_v):
+                            xe = xw_v[0] if med_min else xw_v[-1]
+                            xm = float(np.median(xw_v[xw_v <= xe + 2] if med_min else xw_v[xw_v >= xe - 2]))
+                            rdw[zi, yi], vw[zi, yi], nrx[zi, yi] = ((xm - float(X_sep[zi, yi])) if med_min else (float(X_sep[zi, yi]) - xm)), True, xm
+                    if int(np.sum(vc)) < 4:
+                        continue
+                    _, nnc = ndimage.distance_transform_edt(~vc, return_indices=True)
+                    dc = np.clip(ndimage.gaussian_filter(rdc[nnc[0], nnc[1]], sigma=1.8), -1.5, 2.0)
+                    if int(np.sum(vw)) >= 4:
+                        _, nnw = ndimage.distance_transform_edt(~vw, return_indices=True)
+                        dw = np.clip(ndimage.gaussian_filter(rdw[nnw[0], nnw[1]], sigma=1.2), -3.0, wld_r - 0.5)
+                    else:
+                        dw = dc
+                    cw = np.clip(1.0 - (ndimage.distance_transform_edt(hm) / max(cw_px, 1.0)), 0.0, 1.0)
+                    ix = (X_sep + (1.0 - cw) * dc + cw * dw) if med_min else (X_sep - ((1.0 - cw) * dc + cw * dw))
+                    ov_r = ndimage.binary_dilation(hm, structure=SELEM_2D, iterations=ov_i) & (~hm) & vw
+
+                    cand_arr = np.copy(arr_cur)
+                    cand_pat = np.zeros_like(arr_cur, dtype=np.uint8)
+                    for zi, yi in zip(*np.where(hm | ov_r)):
+                        xc = int(np.clip(round(float(ix[zi, yi])), 0, X - 1))
+                        x0, x1 = max(0, xc - h_thk), min(X, xc + h_thk + 1)
+                        if ov_r[zi, yi] and not np.isnan(nrx[zi, yi]) and abs(int(round(float(nrx[zi, yi]))) - xc) <= m_br:
+                            xn = int(round(float(nrx[zi, yi])))
+                            x0, x1 = max(0, min(x0, xn)), min(X, max(x1, xn + 1))
+                        _write_slab_avoiding_neighbors(cand_arr, cand_pat, None, zi, yi, x0, x1, med_min, arr_oth, arr_pha_use, 4)
+
+                    if np.max(cand_pat) == 0:
+                        continue
+                    dB1, dB2, n_vox, new_bub = _eval_patch_topology_delta(arr_cur, cand_pat, arr_oth, arr_pha_use)
+                    verd = _classify_patch(dB1, dB2, new_bub)
+                    lat_adj = float(np.mean(just_behind_2d[hm])) if pass_lbl == "1B_MedPeelYZ" else 0.0
+                    p_mm3, b_mm3 = n_vox * vox_mm3, new_bub * vox_mm3
+                    rows.append({
+                        "Subject": sid, "Domain": dom, "Pass": pass_lbl, "d_cut": int(d_cut),
+                        "Hole_2D_px": int(np.sum(hm)), "Patch_mm3": round(p_mm3, 1),
+                        "Trapped_Bub_mm3": round(b_mm3, 1), "Total_Impact_mm3": round(p_mm3 + b_mm3, 1),
+                        "dB1": dB1, "dB2": dB2, "Lat_Adj_Frac": round(lat_adj, 2), "Verdict": verd
+                    })
+                    if dB1 < 0:
+                        true_union |= cand_pat
+                    else:
+                        false_union |= cand_pat
+                        false_vol_total += (p_mm3 + b_mm3)
+                    arr_cur = np.maximum(arr_cur, cand_pat)
+
+            # --- PASS 3 (+/-45° Oblique Hinge Shear on h_corr = med_corr | fl_band) ---
+            for sign_mode in (+1, -1):
+                pass_lbl = f"3_Diag45({'+' if sign_mode > 0 else '-'})"
+                u_size = ((Z + X - 1) // 2) + 1
+                zv, yv, xv = np.where((arr_cur > 0) & h_corr)
+                if len(zv) == 0:
+                    continue
+                ub = (zv + xv) // 2 if sign_mode > 0 else (zv - xv + (X - 1)) // 2
+                proj = np.zeros((u_size, Y), dtype=bool); proj[ub, yv] = True
+                holes_d, _ = count_2d_enclosed_holes(proj, True, 3, 4000)
+                if not np.any(holes_d):
+                    continue
+                sx_a, cx_a = np.zeros((u_size, Y), dtype=np.float64), np.zeros((u_size, Y), dtype=np.int32)
+                np.add.at(sx_a, (ub, yv), xv.astype(np.float64)); np.add.at(cx_a, (ub, yv), 1)
+                mx = np.divide(sx_a, np.maximum(cx_a, 1))
+                safe_z = ndimage.binary_dilation(h_corr, iterations=1)
+                lbl_d, n_d = label(holes_d, return_num=True, connectivity=2)
+                for did in range(1, n_d + 1):
+                    hm = (lbl_d == did); hu, hy = np.where(hm)
+                    rim = ndimage.binary_dilation(hm, structure=SELEM_2D, iterations=2) & (~hm) & proj
+                    if int(np.sum(rim)) < 5:
+                        continue
+                    ru, ry = np.where(rim)
+                    if not (np.any(ru < np.mean(hu)) and np.any(ru > np.mean(hu)) and np.any(ry < np.mean(hy)) and np.any(ry > np.mean(hy))):
+                        continue
+                    vr = rim & (cx_a > 0)
+                    if int(np.sum(vr)) < 4 or float(np.std(mx[vr])) > 5.5:
+                        continue
+                    _, nni = ndimage.distance_transform_edt(~vr, return_indices=True)
+                    ix = ndimage.gaussian_filter(mx[nni[0], nni[1]], sigma=1.2)
+                    cand_pat = np.zeros_like(arr_cur, dtype=np.uint8)
+                    for ui, yi in zip(*np.where(ndimage.binary_dilation(hm, structure=SELEM_2D, iterations=ov_i) & (hm | rim))):
+                        xc = int(round(float(ix[ui, yi])))
+                        for ue in (2 * ui, 2 * ui + 1):
+                            for dx in (-1, 0, 1):
+                                x_c = xc + dx
+                                z_c = (ue - x_c) if sign_mode > 0 else (ue - (X - 1) + x_c)
+                                if 0 <= z_c < Z and 0 <= x_c < X and safe_z[z_c, yi, x_c]:
+                                    if (arr_oth is not None and arr_oth[z_c, yi, x_c] > 0) or (arr_pha_use is not None and arr_pha_use[z_c, yi, x_c] > 0):
+                                        continue
+                                    if arr_cur[z_c, yi, x_c] == 0:
+                                        cand_pat[z_c, yi, x_c] = 1
+                    if np.max(cand_pat) == 0:
+                        continue
+                    dB1, dB2, n_vox, new_bub = _eval_patch_topology_delta(arr_cur, cand_pat, arr_oth, arr_pha_use)
+                    verd = _classify_patch(dB1, dB2, new_bub)
+                    p_mm3, b_mm3 = n_vox * vox_mm3, new_bub * vox_mm3
+                    rows.append({
+                        "Subject": sid, "Domain": dom, "Pass": pass_lbl, "d_cut": int(d_cut),
+                        "Hole_2D_px": int(np.sum(hm)), "Patch_mm3": round(p_mm3, 1),
+                        "Trapped_Bub_mm3": round(b_mm3, 1), "Total_Impact_mm3": round(p_mm3 + b_mm3, 1),
+                        "dB1": dB1, "dB2": dB2, "Lat_Adj_Frac": np.nan, "Verdict": verd
+                    })
+                    if dB1 < 0:
+                        true_union |= cand_pat
+                    else:
+                        false_union |= cand_pat
+                        false_vol_total += (p_mm3 + b_mm3)
+                    arr_cur = np.maximum(arr_cur, cand_pat)
+
+            if false_vol_total > 0 or sid == "P035":
+                # Also isolate the exact Pass-6 trapped pockets caused by false_union
+                with_false = (arr_raw > 0) | (true_union > 0) | (false_union > 0)
+                with_true  = (arr_raw > 0) | (true_union > 0)
+                bub_f = (ndimage.binary_fill_holes(with_false) & (~with_false)) & (~(ndimage.binary_fill_holes(with_true) & (~with_true)))
+                cav_vis_cache[(sid, dom)] = {
+                    "false_vol": false_vol_total, "img": im,
+                    "raw": arr_raw, "true_p": true_union,
+                    "false_p": false_union, "false_bub": bub_f.astype(np.uint8)
+                }
+
+    df_aud = pd.DataFrame(rows)
+    print(f"\n=== READ-ONLY CONCAVITY & TOPOLOGY AUDIT COMPLETE ({time.time() - t0:.1f}s | N={len(subjs)} subjects) ===")
+    if df_aud.empty:
+        print("No candidate patches found.")
+        return df_aud
+
+    print("\n--- 1. COHORT SUMMARY BY PASS & TOPOLOGICAL VERDICT ---")
+    grp = df_aud.groupby(["Pass", "Verdict"]).agg(
+        N_Patches=("Patch_mm3", "count"),
+        N_Cavities=("Subject", lambda s: len(set(zip(s, df_aud.loc[s.index, "Domain"])))),
+        Sum_Patch_mm3=("Patch_mm3", "sum"),
+        Sum_TrappedBub_mm3=("Trapped_Bub_mm3", "sum"),
+        Sum_TotalImpact_mm3=("Total_Impact_mm3", "sum"),
+        Med_LatAdj=("Lat_Adj_Frac", "median"),
+    ).reset_index()
+    print(grp.to_string(index=False))
+
+    false_df = df_aud[df_aud["dB1"] >= 0].sort_values("Total_Impact_mm3", ascending=False)
+    n_aff_cavs = len(false_df[["Subject", "Domain"]].drop_duplicates())
+    print(f"\n--- 2. FALSE CONCAVITY IMPACT (dB1 >= 0) ---")
+    print(f"  Affected cavities : {n_aff_cavs} / {len(subjs) * 2}")
+    print(f"  Total false slab  : {false_df['Patch_mm3'].sum():.1f} mm³")
+    print(f"  Total trapped bub : {false_df['Trapped_Bub_mm3'].sum():.1f} mm³ (amplified by Pass 6!)")
+    print(f"  Combined false vol: {false_df['Total_Impact_mm3'].sum():.1f} mm³")
+
+    print("\n--- 3. TOP 20 LARGEST SUSPECT CONCAVITY PATCHES (dB1 >= 0) ---")
+    print(false_df.head(20).to_string(index=False))
+
+    print("\n--- 4. MIXED PATCHES (dB1 < 0 AND Trapped_Bub > 0 — CHECK CAREFULLY) ---")
+    mix_df = df_aud[df_aud["Verdict"] == "MIXED_PERF_PLUS_POCKET"].sort_values("Trapped_Bub_mm3", ascending=False)
+    print(f"  Count: {len(mix_df)} patches")
+    if not mix_df.empty:
+        print(mix_df.head(12).to_string(index=False))
+
+    # --- 5. INTERACTIVE 3D HTML AUDIT FOR P035 + TOP 5 LARGEST FALSE-CONCAVITY CAVITIES ---
+    ranked_keys = sorted(cav_vis_cache.keys(), key=lambda k: cav_vis_cache[k]["false_vol"], reverse=True)
+    show_keys = []
+    if ("P035", "right") in cav_vis_cache:
+        show_keys.append(("P035", "right"))
+    for k in ranked_keys:
+        if k not in show_keys and cav_vis_cache[k]["false_vol"] > 0:
+            show_keys.append(k)
+        if len(show_keys) >= 6:
+            break
+
+    if show_keys:
+        cols = min(3, len(show_keys))
+        rows_n = int(np.ceil(len(show_keys) / cols))
+        fig = make_subplots(
+            rows=rows_n, cols=cols,
+            specs=[[{"type": "scene"} for _ in range(cols)] for _ in range(rows_n)],
+            subplot_titles=[f"{s} {d.upper()} | False={cav_vis_cache[(s, d)]['false_vol']:.1f} mm³" for s, d in show_keys],
+            horizontal_spacing=0.02, vertical_spacing=0.06
+        )
+        for idx_k, (s, d) in enumerate(show_keys):
+            r_i, c_i = (idx_k // cols) + 1, (idx_k % cols) + 1
+            vc = cav_vis_cache[(s, d)]
+            sh_leg = (idx_k == 0)
+            _add_binary_mesh_trace(fig, vc["raw"],       vc["img"], "#cbd5e1", 0.30, "Raw CT Airway",             row=r_i, col=c_i, step_size=2, showlegend=sh_leg)
+            _add_binary_mesh_trace(fig, vc["true_p"],    vc["img"], "#10b981", 0.95, "KEEP: True Perf (dB1 < 0)", row=r_i, col=c_i, step_size=2, showlegend=sh_leg)
+            _add_binary_mesh_trace(fig, vc["false_p"],   vc["img"], "#e11d48", 0.98, "REJECT: False Slab (dB1>=0)", row=r_i, col=c_i, step_size=2, showlegend=sh_leg)
+            _add_binary_mesh_trace(fig, vc["false_bub"], vc["img"], "#a855f7", 0.90, "REJECT: Trapped Pass-6 Pocket", row=r_i, col=c_i, step_size=2, showlegend=sh_leg)
+
+        cam = dict(eye=dict(x=-1.45, y=-0.4, z=0.15))
+        lay_upd = {f"scene{'' if i == 1 else i}": dict(aspectmode="data", camera=cam) for i in range(1, len(show_keys) + 1)}
+        fig.update_layout(
+            title="Read-Only Concavity Audit: Green = True Perforation (dB1<0) | Red = False Concavity Slab (dB1>=0) | Purple = Trapped Pass-6 Pocket",
+            height=460 * rows_n, margin=dict(l=10, r=10, t=70, b=10), **lay_upd
+        )
+        out_html = os.path.join(MASTER_AUDIT_DIR, "stage2_concavity_audit_top6.html")
+        fig.write_html(out_html, include_plotlyjs="cdn")
+        print(f"\n  -> Saved 3D Concavity Verification HTML: {out_html}")
+
+    return df_aud
+
+
+df_concavity_audit = audit_stage2_candidates_readonly(target_patients)
+
+# %%
 # +
 # =========================================================================
 # 20-SECOND STRICT GENUS-0 RECONSTRUCTION SCAFFOLD FINDER (NO RE-OPT)
@@ -3711,123 +4785,6 @@ for dom in ("right", "left"):
         best_g0_refs[dom] = df_g0.iloc[0]["Ref"]
 
 print(f"\n  -> Recommended Strictly Genus-0 PREFERRED_REFS: {best_g0_refs}")
-
-# %%
-# +
-# =========================================================================
-# 15-SECOND WARP POLISH SWEEP ON WINNING SCAFFOLDS (P059 RIGHT / P019 LEFT)
-# =========================================================================
-WIN_REFS = {"right": "P059", "left": "P019"}
-SWEEP_CONFIGS = [
-    ("3D-Biharm (linear, s=0.5)",   "rbf", "linear",            0.5),
-    ("3D-Biharm (linear, s=1.5)",   "rbf", "linear",            1.5),
-    ("3D-Biharm (linear, s=3.0)",   "rbf", "linear",            3.0),
-    ("TPS r2lnr (s=5.0)",           "rbf", "thin_plate_spline", 5.0),
-    ("TPS r2lnr (s=25.0)",          "rbf", "thin_plate_spline", 25.0),
-    ("TPS r2lnr (s=80.0)",          "rbf", "thin_plate_spline", 80.0),
-    ("sw.MeshWarper (iso 0.60)",    "sw",  None,                0.0),
-]
-
-best_polished = {}
-
-for dom in ("right", "left"):
-    ref_id = WIN_REFS[dom]
-    p_files = sorted(glob.glob(os.path.join(P_DIR_R, f"P*_{dom}*world.particles"))) or sorted(glob.glob(os.path.join(P_DIR_R, f"P*_{dom}*local.particles")))
-    subjs = [s for s in sorted({os.path.basename(f).split("_")[0] for f in p_files}) if s not in ACTIVE_EXCLUDE]
-
-    clouds, norms, smap = [], [], {}
-    for s in subjs:
-        pf, vf = _find_p(s, dom), os.path.join(OPT_DIR, f"{s}_{dom}_target.vtk")
-        if not (pf and os.path.exists(vf)):
-            continue
-        pts = np.loadtxt(pf)
-        if pts.shape != (1024, 3):
-            continue
-        v, _, vn, _ = _mesh_vf_norms(vf)
-        _, nn = cKDTree(v).query(pts, k=1)
-        clouds.append(pts); norms.append(vn[nn]); smap[s] = pts
-
-    C, Nm = np.stack(clouds, axis=0), np.stack(norms, axis=0)
-    mc = np.mean(C, axis=0)
-    mn = np.sum(Nm, axis=0); mn_u = mn / np.maximum(np.linalg.norm(mn, axis=1, keepdims=True), 1e-12)
-
-    anti_pairs = [(i, j) for i, j in sorted(cKDTree(mc).query_pairs(r=2.5)) if float(np.dot(mn_u[i], mn_u[j])) <= -0.50]
-    ang = np.degrees(np.arccos(np.clip(np.sum(Nm * mn_u[None, :, :], axis=2), -1.0, 1.0)))
-    keep = (np.mean(ang, axis=0) <= MAX_HANDLE_SPREAD_DEG)
-    for i, j in anti_pairs:
-        if float(np.mean(np.sum((C[:, j, :] - C[:, i, :]) * (mc[j] - mc[i])[None, :], axis=1) < 0.0)) * 100.0 >= MAX_PAIR_INV_RATE_PCT:
-            keep[i] = False; keep[j] = False
-
-    iso_vtk = _iso_mesh(ref_id, dom)
-    rv, rf, rvn, rfn = _mesh_vf_norms(iso_vtk)
-    base_f120, base_f150 = _count_folds(rf, rfn)
-    ref_ctrl, tar_ctrl = smap[ref_id][keep], mc[keep]
-
-    rows = [{"Method": f"UNWARPED BASELINE ({ref_id})", "MedFit_mm": "-", "P95Fit_mm": "-", "Flips_lt0": "-", "Folds_120": base_f120, "Folds_150": base_f150}]
-    vis_cands = {}
-
-    for label_m, mode, kern, sm in SWEEP_CONFIGS:
-        if mode == "rbf":
-            rbf = RBFInterpolator(ref_ctrl, tar_ctrl - ref_ctrl, kernel=kern, smoothing=sm)
-            wv = rv + rbf(rv)
-            wf = rf
-        else:
-            wp = sw.MeshWarper()
-            wp.generateWarp(sw.Mesh(iso_vtk), np.ascontiguousarray(ref_ctrl, dtype=np.float64))
-            wm = wp.buildMesh(np.ascontiguousarray(tar_ctrl, dtype=np.float64))
-            wv, wf = np.array(wm.points(), dtype=np.float64), np.array(wm.faces(), dtype=np.int64)
-
-        fn = np.cross(wv[wf[:, 1]] - wv[wf[:, 0]], wv[wf[:, 2]] - wv[wf[:, 0]])
-        if float(np.sum(wv[wf[:, 0]] * fn)) / 6.0 < 0.0:
-            fn = -fn
-        fn_u = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
-        vn = np.zeros_like(wv)
-        np.add.at(vn, wf[:, 0], fn); np.add.at(vn, wf[:, 1], fn); np.add.at(vn, wf[:, 2], fn)
-        vn_u = vn / np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
-
-        d_fit, nn_m = cKDTree(wv).query(mc, k=1)
-        flips = int(np.sum(np.sum(vn_u[nn_m] * mn_u, axis=1) < 0.0))
-        f120, f150 = _count_folds(wf, fn_u)
-        rows.append({
-            "Method": label_m,
-            "MedFit_mm": round(float(np.median(d_fit)), 3),
-            "P95Fit_mm": round(float(np.percentile(d_fit, 95)), 3),
-            "Flips_lt0": flips, "Folds_120": f120, "Folds_150": f150
-        })
-        vis_cands[label_m] = (wv, wf, f150)
-
-    df_s = pd.DataFrame(rows)
-    print(f"\n=== [{dom.upper()}] WARP POLISH SWEEP ({ref_id}, iso 0.60, {len(rf)} faces) ===")
-    print(df_s.to_string(index=False))
-
-    # Pick lowest Folds_150 among methods keeping MedFit <= 0.35 mm
-    valid_m = [r for r in rows[1:] if r["MedFit_mm"] <= 0.35] or rows[1:]
-    win_row = min(valid_m, key=lambda r: (r["Folds_150"], r["Folds_120"], r["Flips_lt0"]))
-    best_polished[dom] = (ref_id, win_row["Method"], *vis_cands[win_row["Method"]])
-
-fig = make_subplots(
-    rows=1, cols=2, specs=[[{"type": "scene"}, {"type": "scene"}]],
-    subplot_titles=[
-        f"Left ({best_polished['left'][0]}): {best_polished['left'][1]} | >150°={best_polished['left'][4]}",
-        f"Right ({best_polished['right'][0]}): {best_polished['right'][1]} | >150°={best_polished['right'][4]}"
-    ],
-    horizontal_spacing=0.02
-)
-for col_i, (dom, col_hex) in enumerate((("left", "#A31638"), ("right", "#E6B800")), start=1):
-    _, _, wv, wf, _ = best_polished[dom]
-    fig.add_trace(go.Mesh3d(
-        x=wv[:, 0], y=wv[:, 1], z=wv[:, 2], i=wf[:, 0], j=wf[:, 1], k=wf[:, 2],
-        color=col_hex, opacity=1.0, flatshading=False,
-        lighting=dict(ambient=0.45, diffuse=0.75, specular=0.25, roughness=0.5),
-        showlegend=False
-    ), row=1, col=col_i)
-fig.update_layout(
-    title="Best Polished Isotropic Scaffolds (Mean Fit <= 0.35 mm, Minimal Dihedral Folds)",
-    scene=dict(aspectmode="data", camera=dict(eye=dict(x=1.85, y=-0.25, z=0.20))),
-    scene2=dict(aspectmode="data", camera=dict(eye=dict(x=-1.85, y=-0.25, z=0.20))),
-    height=640, margin=dict(l=10, r=10, t=65, b=10)
-)
-fig.show(config={"displayModeBar": True, "scrollZoom": True})
 
 
 # %%
@@ -4027,149 +4984,199 @@ fig.show(config={"displayModeBar": True})
 print(f"\n  -> Saved Meatus Compartment Verification Sheet: {out_m}")
 
 # %%
-# +
-# =========================================================================
-# 5-SECOND READ-ONLY AUDIT: POSTERIOR FLOOR / PRE-CHOANAL BITE SCANNER
-# =========================================================================
-FLOOR_BITE_Y_START_FRAC = 0.35   # Starts posterior to the anterior nostril/vestibule arch
-FLOOR_BITE_Z_CEIL_FRAC  = 0.45   # Restricts search to the inferior meatus / hard-palate zone
-MIN_FLOOR_BITE_AREA_MM2 = 4.0
-MIN_FLOOR_BITE_DEPTH_MM = 2.0
-MIN_FLOOR_SH_PROM_MM    = 1.8    # Both anterior floor AND posterior choana shoulders must drop below bay apex
-MAX_FLOOR_CHORD_SLOPE   = 0.55   # Hard palate is nearly flat (rejects steep vertical walls)
+# %%
+# 10-SECOND READ-ONLY CHECK ON P052 RIGHT (VOXELS + SIMULATED STAGE-4 SDF SURFACE)
+im_raw = sitk.ReadImage(os.path.join(INPUT_DIR, "P052_right.nrrd"))
+raw_a  = (sitk.GetArrayFromImage(im_raw) > 0).astype(np.uint8)
+pha_a  = (sitk.GetArrayFromImage(sitk.ReadImage(os.path.join(INPUT_DIR, "P052_pharynx.nrrd"))) > 0).astype(np.uint8)
+oth_a  = (sitk.GetArrayFromImage(sitk.ReadImage(os.path.join(INPUT_DIR, "P052_left.nrrd"))) > 0).astype(np.uint8)
 
-selem_2d = np.ones((3, 3), dtype=bool)
-floor_hits = []
-floor_previews = []
+rep_new = repair_perforations_and_bites(raw_a, pha_a, oth_a, im_raw.GetSpacing(), "P052", "right", SEAL_CFG)[0]
 
-for p in target_patients:
-    pha_p = os.path.join(INPUT_DIR, f"{p}_pharynx.nrrd")
-    arr_pha = (sitk.GetArrayFromImage(sitk.ReadImage(pha_p)) > 0).astype(np.uint8) if os.path.exists(pha_p) else None
+# 1) Re-run exact ROI check
+Z, Y, X = rep_new.shape
+org, spc = np.array(im_raw.GetOrigin()), np.array(im_raw.GetSpacing())
+y_mask = ((org[1] + np.arange(Y) * spc[1]) >= -295.0) & ((org[1] + np.arange(Y) * spc[1]) <= -270.0)
+zs_occ = np.where(rep_new > 0)[0]
+z_mid  = int(zs_occ.min() + 0.50 * (zs_occ.max() - zs_occ.min()))
+roi = np.zeros((Z, Y), dtype=bool); roi[z_mid:, y_mask] = True
 
-    for dom in ("right", "left"):
-        rep_p = os.path.join(OPT_DIR, f"{p}_{dom}_repaired.nrrd")
-        if not os.path.exists(rep_p):
-            continue
-        im = sitk.ReadImage(rep_p)
-        sp = im.GetSpacing()
-        sx, sy, sz = float(sp[0]), float(sp[1]), float(sp[2])
-        px_area, yz_px = sy * sz, 0.5 * (sy + sz)
-        arr = (sitk.GetArrayFromImage(im) > 0).astype(np.uint8)
-        Z, Y, X = arr.shape
-        if np.max(arr) == 0:
-            continue
+thk_new = np.sum(rep_new > 0, axis=2)
+h0_new  = int(np.sum(ndimage.binary_fill_holes(thk_new >= 1) & (thk_new == 0) & roi))
+t1_new  = int(np.sum(ndimage.binary_fill_holes(thk_new >= 2) & (thk_new == 1) & roi))
+t2_new  = int(np.sum(ndimage.binary_erosion(ndimage.binary_fill_holes(thk_new >= 1)) & (thk_new == 2) & roi))
+_, b1_r, _, _ = compute_betti_3d_exact(raw_a)
+_, b1_n, b2_n, _ = compute_betti_3d_exact(rep_new)
+print(f"NEW P052 RIGHT | B1: {b1_r} -> {b1_n}, B2={b2_n} | ROI 0-vox={h0_new} px | 1-vox={t1_new} px | 2-vox={t2_new} px")
 
-        rf = ndimage.binary_fill_holes(np.any(arr > 0, axis=2))
-        lf, nf = label(rf, return_num=True, connectivity=2)
-        pf = (lf == (int(np.argmax([int(np.sum(lf == i)) for i in range(1, nf + 1)])) + 1)) if nf > 1 else rf
+# 2) Simulate Stage-4 SDF smoothing (SignedMaurerDistanceMap + Gaussian sigma=0.75 mm -> isosurface 0)
+sdf = ndimage.distance_transform_edt(rep_new > 0) - ndimage.distance_transform_edt(rep_new == 0)
+sdf_smooth = ndimage.gaussian_filter(sdf.astype(np.float32), sigma=1.2)
+sdf_bin = (sdf_smooth >= 0.0).astype(np.uint8)
+_, b1_sdf, _, _ = compute_betti_3d_exact(sdf_bin)
+thk_sdf = np.sum(sdf_bin > 0, axis=2)
+h0_sdf  = int(np.sum(ndimage.binary_fill_holes(thk_sdf >= 1) & (thk_sdf == 0) & roi))
+print(f"POST-SDF CHECK | B1={b1_sdf} | ROI 0-vox holes after SDF smoothing = {h0_sdf} px")
 
-        cz, cy = np.where(pf)
-        z_min, z_max, y_min, y_max = int(np.min(cz)), int(np.max(cz)), int(np.min(cy)), int(np.max(cy))
-        z_span, y_span = max(1, z_max - z_min), max(1, y_max - y_min)
-        z_ceil = z_min + int(FLOOR_BITE_Z_CEIL_FRAC * z_span)
-        ant_min = detect_ant_is_min_y(arr, arr_pha)
+# 3) Visual check of post-SDF mesh (matches Stage 4 appearance)
+fig = go.Figure()
+_add_binary_mesh_trace(fig, sdf_bin, im_raw, "#E6B800", 1.0, "P052 Right Post-SDF", step_size=1, showlegend=True)
+fig.update_layout(title="P052 Right: Post-SDF Surface Preview (Verify Sieve Sealed)", height=560,
+                  scene=dict(aspectmode="data", camera=dict(eye=dict(x=1.55, y=-0.15, z=0.08))))
+out_p52 = os.path.join(MASTER_AUDIT_DIR, "P052_post_sdf_sieve_check.html")
+fig.write_html(out_p52, include_plotlyjs="cdn")
+print(f"  -> Saved Post-SDF preview: {out_p52}")
 
-        if ant_min:
-            y_lo, y_hi = y_min + int(FLOOR_BITE_Y_START_FRAC * y_span), y_max
-        else:
-            y_lo, y_hi = y_min, y_max - int(FLOOR_BITE_Y_START_FRAC * y_span)
+# %%
+# %%
+# 2-SECOND PROBE: ANGLE SWEEP (-20°..+20°) + PEELED SHEET (Pass 1B) GATE TRACE ON P052 RIGHT
+im = sitk.ReadImage(os.path.join(INPUT_DIR, "P052_right.nrrd"))
+arr_raw = (sitk.GetArrayFromImage(im) > 0).astype(np.uint8)
+pha_p = os.path.join(INPUT_DIR, "P052_pharynx.nrrd")
+oth_p = os.path.join(INPUT_DIR, "P052_left.nrrd")
+arr_pha = (sitk.GetArrayFromImage(sitk.ReadImage(pha_p)) > 0).astype(np.uint8) if os.path.exists(pha_p) else None
+arr_oth = (sitk.GetArrayFromImage(sitk.ReadImage(oth_p)) > 0).astype(np.uint8) if os.path.exists(oth_p) else None
 
-        ys_v = np.array([yr for yr in range(y_lo, y_hi + 1) if np.any(pf[:, yr])], dtype=np.int32)
-        if len(ys_v) < 10:
-            continue
+# Reproduce V7 state through Pass 1A
+arr_out = np.copy(arr_raw)
+grafted = np.zeros_like(arr_raw, dtype=np.uint8)
+med_aux = np.zeros_like(arr_raw, dtype=np.uint8)
+if ENABLE_FLAT_CHOANA_SEAL:
+    cho_m, _ = repair_flat_choana_backstop(arr_out, arr_raw, arr_pha, arr_oth, "P052", "right", 3, False)
+    grafted = np.maximum(grafted, cho_m)
 
-        # Inferior boundary z_floor(y): first True voxel scanning upward from z=0
-        z_fl_full = np.full(Y, np.nan, dtype=np.float64)
-        z_fl_v = np.argmax(pf[:, ys_v], axis=0).astype(np.float64)
-        z_fl_full[ys_v] = z_fl_v
+sheet_med, lat_det, x_env, med_min = _extract_medial_sheet_v7(arr_out, "right", w_sheet=6)
+lat_det_pad1 = ndimage.binary_dilation(lat_det, structure=np.ones((3, 3, 3), dtype=bool), iterations=1) & (arr_raw == 0)
+_repair_roof_flush_v7(arr_out, grafted, med_aux, x_env, med_min, sheet_med, lat_det, lat_det_pad1, arr_oth, arr_pha, im.GetSpacing(), ov_i=3)
+sheet_med_active = sheet_med | (med_aux > 0)
+_repair_yz_septal_flush_v7(arr_out, grafted, med_aux, arr_raw, sheet_med_active, lat_det, lat_det_pad1, x_env, med_min, arr_oth, arr_pha, True, 3, False)
+sheet_med_active = sheet_med | (med_aux > 0)
+_repair_yz_septal_flush_v7(arr_out, grafted, med_aux, arr_raw, sheet_med_active, lat_det, lat_det_pad1, x_env, med_min, arr_oth, arr_pha, False, 3, True)
+sheet_med_active = sheet_med | (med_aux > 0)
 
-        # 1D Lower Convex Hull via inverted upper_convex_hull_1d
-        hy, neg_hz = upper_convex_hull_1d(ys_v, -z_fl_v)
-        hz = -neg_hz
-        z_hull_all = np.interp(np.arange(Y, dtype=np.float64), hy, hz)
+# 1) Check RAW vs POST-1A at 0° AND across small XY tilt angles (-20° to +20°)
+raw_p0 = np.any(arr_raw > 0, axis=2)
+_, n_raw0 = label(ndimage.binary_fill_holes(raw_p0) & (~raw_p0), return_num=True, connectivity=2)
+print(f"=== 1. UNPEELED FULL-VOLUME ENCLOSED HOLES ON P052 RIGHT (RAW 0°: {n_raw0}) ===")
+Z, Y, X = arr_out.shape
+zv, yv, xv = np.where(arr_out > 0)
+xc_m = 0.5 * (X - 1)
+for deg in (-20, -15, -10, -5, 0, 5, 10, 15, 20):
+    t = np.tan(np.radians(deg))
+    ys = np.round(yv + (xv - xc_m) * t).astype(np.int32)
+    y_min_s = int(ys.min())
+    proj_a = np.zeros((Z, int(ys.max()) - y_min_s + 1), dtype=bool)
+    proj_a[zv, ys - y_min_s] = True
+    h_a = ndimage.binary_fill_holes(proj_a) & (~proj_a)
+    _, n_a = label(h_a, return_num=True, connectivity=2)
+    print(f"  XY tilt {deg:+3d}° -> {n_a:2d} enclosed holes ({int(h_a.sum()):3d} total px)")
 
-        z_idx = np.arange(Z, dtype=np.float64)[:, None]
-        y_in = (np.arange(Y) >= int(ys_v[0])) & (np.arange(Y) <= int(ys_v[-1]))
-        low_hull = (z_idx >= np.ceil(z_hull_all[None, :])) & (z_idx <= float(z_ceil)) & y_in[None, :]
-        bays = low_hull & (~pf)
-        if not np.any(bays):
-            continue
+# 2) Check PEELED MEDIAL SHEET (sheet_med_active) at 0° — and see WHY Pass 1B rejected each hole!
+proj_s = np.any(sheet_med_active, axis=2)
+h_s = ndimage.binary_fill_holes(proj_s) & (~proj_s)
+lh, nh = label(h_s, return_num=True, connectivity=2)
+selem = np.ones((3, 3), dtype=bool)
+lat_dir = 1 if med_min else -1
+print(f"\n=== 2. PEELED MEDIAL SHEET (sheet_med_active) 0° HOLES AFTER V7: {nh} ===")
+for hid in range(1, nh + 1):
+    hm = (lh == hid); hz, hy = np.where(hm)
+    if len(hz) < 2:
+        continue
+    inner_rim = ndimage.binary_dilation(hm, structure=selem, iterations=2) & (~hm) & proj_s
+    rz, ry = np.where(inner_rim)
+    span_ok = (np.any(ry < np.mean(hy)) and np.any(ry > np.mean(hy)) and np.any(rz < np.mean(hz)) and np.any(rz > np.mean(hz))) if len(hz) >= 4 else True
+    xf_in, v_in = np.zeros((Z, Y), dtype=np.float32), np.zeros((Z, Y), dtype=bool)
+    for zi, yi in zip(rz, ry):
+        xs = np.where(sheet_med_active[zi, yi, :])[0]
+        if len(xs):
+            xf_in[zi, yi], v_in[zi, yi] = float(xs.min() if med_min else xs.max()), True
+    if int(v_in.sum()) < 4:
+        print(f"  SheetHole #{hid:2d} | px={len(hz):3d} | Z={hz.mean():.0f}, Y={hy.mean():.0f} | FAIL: rim<4")
+        continue
+    _, nni = ndimage.distance_transform_edt(~v_in, return_indices=True)
+    ix_face = ndimage.gaussian_filter(xf_in[nni[0], nni[1]], sigma=1.5)
+    ix_mid = ix_face + 1.0 * float(lat_dir)
+    thr_ok = _contour_patch_passes_thread_test(arr_raw, hm, ix_mid, np.ones_like(ix_mid), axis_mode="x", pad=7)
 
-        chord = low_hull & ndimage.binary_dilation(~low_hull, structure=selem_2d, iterations=1)
-        chord[max(0, z_ceil - 1):min(Z, z_ceil + 2), :] = False
-        chord[:, max(0, int(ys_v[0]) - 1):min(Y, int(ys_v[0]) + 2)] = False
-        chord[:, max(0, int(ys_v[-1]) - 1):min(Y, int(ys_v[-1]) + 2)] = False
+    apron = ndimage.binary_dilation(hm, structure=selem, iterations=3) & (~hm) & proj_s
+    cand_pat = np.zeros_like(arr_out, dtype=np.uint8)
+    for zi, yi in zip(*np.where(hm | apron)):
+        _stage_flush_medial_slab_v7(cand_pat, arr_out, zi, yi, ix_face[zi, yi], 3 if hm[zi, yi] else 2, med_min, arr_oth, arr_pha, lat_det_pad1, None, 2)
+    s3 = np.ones((3, 3, 3), dtype=bool)
+    hits_lat = bool(np.any(ndimage.binary_dilation(cand_pat > 0, structure=s3) & lat_det))
+    clean_ok = _cand_patch_is_clean_v7(arr_out, cand_pat, sheet_med_active, lat_det, require_b1_drop=False, pad=8)
+    print(f"  SheetHole #{hid:2d} | px={len(hz):3d} | Z={hz.mean():.0f}, Y={hy.mean():.0f} | "
+          f"Span={str(span_ok):5s} | ThreadOK={str(thr_ok):5s} | Staged={int(cand_pat.sum()):3d} | "
+          f"HitsLat={str(hits_lat):5s} | CleanOK={clean_ok}")
 
-        lb, nb = label(bays, return_num=True, connectivity=2)
-        acc_mask = np.zeros((Z, Y), dtype=bool)
-        for bid in range(1, nb + 1):
-            bm = (lb == bid)
-            area = float(np.sum(bm)) * px_area
-            if area < MIN_FLOOR_BITE_AREA_MM2:
-                continue
-            bz, by = np.where(bm)
-            mpx = bm & chord
-            if int(np.sum(mpx)) < 3:
-                continue
-            mz, my = np.where(mpx)
-            if float(np.mean(mz)) >= float(np.mean(bz)) - 0.3:  # Must open downward
-                continue
-            d_mm = float(np.max(ndimage.distance_transform_edt(~mpx)[bm])) * yz_px
-            oy = np.argsort(my)
-            slope = (abs(float(mz[oy[-1]] - mz[oy[0]])) * sz) / max(abs(float(my[oy[-1]] - my[oy[0]])) * sy, 1e-4)
+# %%
+# %%
+# 5-SECOND SPLIT-TEST: STAGE-2 VOXEL MISS vs. SDF THIN-WALL EROSION (FULL P052 RIGHT)
+im_raw = sitk.ReadImage(os.path.join(INPUT_DIR, "P052_right.nrrd"))
+raw_a  = (sitk.GetArrayFromImage(im_raw) > 0).astype(np.uint8)
+pha_a  = (sitk.GetArrayFromImage(sitk.ReadImage(os.path.join(INPUT_DIR, "P052_pharynx.nrrd"))) > 0).astype(np.uint8)
+oth_a  = (sitk.GetArrayFromImage(sitk.ReadImage(os.path.join(INPUT_DIR, "P052_left.nrrd"))) > 0).astype(np.uint8)
 
-            y0_b, y1_b = int(np.min(by)), int(np.max(by))
-            z_apex = float(np.max(bz))
-            l_sh = z_fl_full[max(0, y0_b - 4):min(Y, y0_b + 2)]; l_sh = l_sh[~np.isnan(l_sh)]
-            r_sh = z_fl_full[max(0, y1_b - 1):min(Y, y1_b + 5)]; r_sh = r_sh[~np.isnan(r_sh)]
-            if len(l_sh) == 0 or len(r_sh) == 0:
-                continue
-            prom_l = (z_apex - float(np.min(l_sh))) * sz
-            prom_r = (z_apex - float(np.min(r_sh))) * sz
-            min_prom = min(prom_l, prom_r)
+rep_new = repair_perforations_and_bites(raw_a, pha_a, oth_a, im_raw.GetSpacing(), "P052", "right", SEAL_CFG)[0]
+sdf = ndimage.distance_transform_edt(rep_new > 0) - ndimage.distance_transform_edt(rep_new == 0)
+sdf_bin = (ndimage.gaussian_filter(sdf.astype(np.float32), sigma=1.2) >= 0.0).astype(np.uint8)
 
-            if d_mm >= MIN_FLOOR_BITE_DEPTH_MM and min_prom >= MIN_FLOOR_SH_PROM_MM and slope <= MAX_FLOOR_CHORD_SLOPE:
-                acc_mask |= bm
-                y_pos_norm = (float(np.mean(by)) - y_min) / y_span
-                if not ant_min:
-                    y_pos_norm = 1.0 - y_pos_norm
-                floor_hits.append({
-                    "Subject": p, "Domain": dom, "Area_mm2": round(area, 1),
-                    "Depth_mm": round(d_mm, 2), "ShL_mm": round(prom_l, 1),
-                    "ShR_mm": round(prom_r, 1), "Slope": round(slope, 2),
-                    "Y_Norm_Post": round(y_pos_norm, 2)
-                })
-        if np.any(acc_mask):
-            floor_previews.append((float(np.sum(acc_mask)) * px_area, p, dom, pf, acc_mask, hy, hz))
+Z, Y, X = rep_new.shape
+org, spc = np.array(im_raw.GetOrigin()), np.array(im_raw.GetSpacing())
 
-print(f"=== POSTERIOR FLOOR-BITE COHORT SCAN (N={len(target_patients)*2} cavities) ===")
-print(f"  -> Detected cavities: {len(floor_previews)}")
-if floor_hits:
-    print(pd.DataFrame(floor_hits).sort_values("Area_mm2", ascending=False).to_string(index=False))
+def _max_run_1d(b):
+    if not np.any(b): return 0
+    d = np.diff(np.concatenate(([0], b.astype(np.int8), [0])))
+    s, e = np.where(d == 1)[0], np.where(d == -1)[0]
+    return int(np.max(e - s)) if len(s) else 0
 
-floor_previews.sort(key=lambda x: x[0], reverse=True)
-show_list = floor_previews[:12]
-if show_list:
-    cols = min(4, len(show_list))
-    rows = int(np.ceil(len(show_list) / cols))
-    fig_fl = make_subplots(
-        rows=rows, cols=cols,
-        subplot_titles=[f"{p} {d.upper()} (+{a:.1f} mm²)" for a, p, d, _, _, _, _ in show_list],
-        horizontal_spacing=0.03, vertical_spacing=0.08
-    )
-    for i_p, (a, p, d, pf, am, hy, hz) in enumerate(show_list):
-        r_i, c_i = (i_p // cols) + 1, (i_p % cols) + 1
-        H, W = pf.shape
-        rgb = np.zeros((H, W, 3), dtype=np.uint8)
-        rgb[pf] = [55, 175, 90]
-        rgb[am] = [0, 225, 255]  # Cyan = proposed Pass 4C posterior floor-bite fill
-        fig_fl.add_trace(go.Image(z=rgb[::-1, :]), row=r_i, col=c_i)
-        fig_fl.add_trace(go.Scatter(
-            x=hy, y=H - 1 - hz, mode="lines", line=dict(color="yellow", width=1.5), showlegend=False
-        ), row=r_i, col=c_i)
-    fig_fl.update_xaxes(showticklabels=False); fig_fl.update_yaxes(showticklabels=False)
-    fig_fl.update_layout(
-        title="Proposed Pass 4C Posterior Floor-Bite Detections (Cyan = Fill, Yellow = Hard-Palate Hull)",
-        height=max(360, rows * 250), showlegend=False, margin=dict(l=15, r=15, t=65, b=15)
-    )
-    fig_fl.show(config={"displayModeBar": True})
+def _count_cam_holes(vol_bin, eye=(1.55, -0.15, 0.08)):
+    zv, yv, xv = np.where(vol_bin > 0)
+    xc = 0.5 * (X - 1)
+    dy_dx, dz_dx = eye[1] / eye[0], eye[2] / eye[0]
+    zp = np.round(zv - (xv - xc) * dz_dx).astype(np.int32)
+    yp = np.round(yv - (xv - xc) * dy_dx).astype(np.int32)
+    z0, y0 = int(zp.min()), int(yp.min())
+    proj = np.zeros((int(zp.max()) - z0 + 1, int(yp.max()) - y0 + 1), dtype=bool)
+    proj[zp - z0, yp - y0] = True
+    h = ndimage.binary_fill_holes(proj) & (~proj)
+    _, nh = label(h, return_num=True, connectivity=2)
+    return nh, int(h.sum())
+
+# 1) Full-cavity 0° & exact-camera-angle hole counts (BEFORE vs AFTER SDF)
+thk_rep = np.sum(rep_new > 0, axis=2)
+thk_sdf = np.sum(sdf_bin > 0, axis=2)
+h0_rep  = ndimage.binary_fill_holes(thk_rep >= 1) & (thk_rep == 0)
+h0_sdf  = ndimage.binary_fill_holes(thk_sdf >= 1) & (thk_sdf == 0)
+nc_rep, pc_rep = _count_cam_holes(rep_new)
+nc_sdf, pc_sdf = _count_cam_holes(sdf_bin)
+
+print(f"=== FULL P052 RIGHT (NO Y-CROP) ===")
+print(f"  0-deg holes    : BEFORE SDF = {int(h0_rep.sum()):3d} px | AFTER SDF = {int(h0_sdf.sum()):3d} px")
+print(f"  Cam-view holes : BEFORE SDF = {nc_rep:2d} holes ({pc_rep:3d} px) | AFTER SDF = {nc_sdf:2d} holes ({pc_sdf:3d} px)")
+
+# 2) Break down every 0° hole present in sdf_bin: what was inside rep_new at those exact pixels?
+lh, nh = label(h0_sdf, return_num=True, connectivity=2)
+print(f"\n=== EVERY POST-SDF 0-DEG HOLE ({nh} total) — DIAGNOSIS IN rep_new ===")
+for hid in range(1, nh + 1):
+    hz, hy = np.where(lh == hid)
+    z_mm = org[2] + hz.mean() * spc[2]
+    y_mm = org[1] + hy.mean() * spc[1]
+    t_vals = thk_rep[hz, hy]
+    runs   = np.array([_max_run_1d(rep_new[zi, yi, :] > 0) for zi, yi in zip(hz, hy)])
+    n_zero = int(np.sum(t_vals == 0))
+    print(f"  Hole #{hid:2d} | px={len(hz):3d} | Z={z_mm:6.1f}mm, Y={y_mm:6.1f}mm | "
+          f"Already0InRep={n_zero:3d}px | RepTotalThk=[{t_vals.min()}..{t_vals.max()}] | "
+          f"RepMaxContigRun=[{runs.min()}..{runs.max()}]")
+
+# 3) Side-by-side HTML: rep_new (raw Stage-2 voxels, step=1) vs sdf_bin (post-SDF, step=1)
+fig = make_subplots(rows=1, cols=2, specs=[[{"type": "scene"}, {"type": "scene"}]],
+                    subplot_titles=["BEFORE SDF: Stage 2 rep_new (step=1)", "AFTER SDF: Post-SDF sdf_bin (step=1)"])
+_add_binary_mesh_trace(fig, rep_new, im_raw, "#E6B800", 1.0, "Before SDF (rep_new)", row=1, col=1, step_size=1, showlegend=True)
+_add_binary_mesh_trace(fig, sdf_bin, im_raw, "#E6B800", 1.0, "After SDF (sdf_bin)",  row=1, col=2, step_size=1, showlegend=True)
+cam = dict(eye=dict(x=1.55, y=-0.15, z=0.08))
+fig.update_layout(height=540, margin=dict(l=10, r=10, t=50, b=10),
+                  scene=dict(aspectmode="data", camera=cam), scene2=dict(aspectmode="data", camera=cam))
+out_cmp = os.path.join(MASTER_AUDIT_DIR, "P052_before_vs_after_sdf.html")
+fig.write_html(out_cmp, include_plotlyjs="cdn")
+print(f"  -> Saved Before vs After SDF comparison: {out_cmp}")

@@ -57,6 +57,9 @@ N_INTERPRET_MODES           = 10
 EXPLORER_K_BASIS            = 30     # 30-mode basis (>90% cumulative variance; captures minor traits)
 RNG_SEED                    = 42
 
+# Set True once after re-running 00 so _display_cache/ refreshes from the new target VTKs; set False afterward
+FORCE_REFRESH_DISPLAY_CACHE = True
+
 # Lightweight display remesh settings (ONLY for interactive HTML; STL export uses full 0.60)
 DISPLAY_REF_REMESH_PCT      = 0.15   # ~4,500 verts/cavity + ~2,000 pharynx = ~11k verts total
 DISPLAY_TARGET_REMESH_PCT   = 0.25   # ~4,500 verts total per embedded comparison target
@@ -127,7 +130,7 @@ def load_vtk_vf(vtk_path):
 def get_cached_decimated_vf(src_vtk, cache_name, pct):
     """Caches lightweight equilateral display meshes so interactive HTML stays tiny and fast."""
     c_path = os.path.join(CACHE_DIR, cache_name)
-    if not os.path.exists(c_path):
+    if FORCE_REFRESH_DISPLAY_CACHE or not os.path.exists(c_path):
         m = sw.Mesh(src_vtk)
         if m.numPoints() > 1200:
             m.remeshPercent(percentage=float(pct), adaptivity=0.0)
@@ -750,6 +753,7 @@ print("\n=== SYNTHETIC CFD MODEL AUDIT (FULL 0.60 MESHES) ===")
 print(df_syn.to_string(index=False))
 
 # +
+# # +
 # =========================================================================
 # 8. MODULE 6: STANDALONE ZERO-KERNEL-RAM 3D EXPLORER (K=30, ALL 73 TARGETS)
 # =========================================================================
@@ -770,7 +774,7 @@ for d in DOMAIN_ORDER:
 
 mesh_target_list = sorted(valid_subjs) if EMBED_ALL_73_TARGET_MESHES else sorted(set(CURATED_TARGET_MESHES) & set(valid_subjs))
 target_meshes_payload = {}
-print(f"  -> Loading {len(mesh_target_list)} target 3D meshes (from _display_cache/)...")
+print(f"  -> Loading {len(mesh_target_list)} target 3D meshes (FORCE_REFRESH={FORCE_REFRESH_DISPLAY_CACHE})...")
 
 for idx_t, s in enumerate(mesh_target_list, start=1):
     dom_m = {}
@@ -815,7 +819,6 @@ for i, s in enumerate(valid_subjs):
         rec_s["pc"] = {"c": [round(float(x), 3) for x in p_c], "p": b64_q16(pts_all - p_c)}
     subj_payload.append(rec_s)
 
-# Global axis range & exact 1:1:1 physical aspect ratio
 all_v0 = np.vstack([disp_data[d]["v_mean"] for d in DOMAIN_ORDER])
 v_min = np.floor((np.min(all_v0, axis=0) - 15.0) / 10.0) * 10.0
 v_max = np.ceil((np.max(all_v0, axis=0) + 15.0) / 10.0) * 10.0
@@ -885,7 +888,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .audit-nav .btn { flex: 1; }
   #audit-pos { font-family: monospace; font-size: 11.5px; font-weight: 700; color: #475569; min-width: 62px; text-align: center; }
   #main { flex: 1; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
-  #topbar { padding: 8px 14px; background: #ffffff; border-bottom: 1px solid #cbd5e1; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: 12px; }
+  #topbar { padding: 8px 14px; background: #ffffff; border-bottom: 1px solid #cbd5e1; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 12px; }
   #topbar select { padding: 4px 8px; border-radius: 4px; border: 1px solid #cbd5e1; font-size: 12px; }
   .badge { padding: 3px 8px; border-radius: 12px; font-size: 11px; font-weight: 700; }
   .b-ok { background: #dcfce7; color: #166534; }
@@ -893,7 +896,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .b-ood { background: #fee2e2; color: #991b1b; }
   #viewports { flex: 1; display: flex; min-height: 0; }
   .vp-wrap { flex: 1; position: relative; min-width: 0; height: 100%; }
-  #vp-target-wrap { display: none; border-left: 2px solid #cbd5e1; }
+  #vp-target-wrap { display: none; }
   .vp-title { position: absolute; top: 6px; left: 12px; z-index: 10; background: rgba(255,255,255,0.88); padding: 3px 8px; border-radius: 4px; font-size: 12px; font-weight: 700; border: 1px solid #e2e8f0; pointer-events: none; }
   #metrics-bar { max-height: 155px; overflow-y: auto; background: #ffffff; border-top: 1px solid #cbd5e1; padding: 8px 14px; font-size: 11.5px; }
   table { width: 100%; border-collapse: collapse; font-size: 11px; }
@@ -992,6 +995,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <label><input type="checkbox" id="chk-right" checked onchange="onDomainFilterChange()" /> Right</label>
     <label><input type="checkbox" id="chk-left" checked onchange="onDomainFilterChange()" /> Left</label>
     <label><input type="checkbox" id="chk-pharynx" checked onchange="onDomainFilterChange()" /> Pharynx</label>
+    <button class="btn" id="btn-swap-lr" style="display:none;" onclick="toggleSwapViews()" title="Flip Left/Right viewport positions">⇄ Swap L/R (Actual | Morphed)</button>
     <span id="status-badge" class="badge b-ok">Standard Model (D_M = 0.00 SD)</span>
     <span id="nearest-badge" style="color:#475569; font-size:11.5px;"></span>
   </div>
@@ -1033,7 +1037,6 @@ function decodeFaces(b64, isU16) {
   return { fi, fj, fk };
 }
 
-// Decode precomputed exact TPS display meshes & K=30 vertex bases
 const MESH = {};
 for (const d of DOMS) {
   const md = DATA.meshes[d];
@@ -1056,12 +1059,12 @@ let sortedOrder = DATA.subjects.map((_, i) => i);
 let syncingCam = false;
 let morphInitialized = false;
 let targetInitialized = false;
+let swapViews = false; // false = Actual Target on Left (audience default); true = Morphed on Left
 
 const nMeshesEmbedded = Object.keys(DATA.target_meshes).length;
 document.getElementById("hdr-meta").textContent =
   `N=${DATA.N} | M=${DATA.M} pts | K=${DATA.K} Modes (${DATA.modes[DATA.K - 1].cum.toFixed(1)}%) | ${nMeshesEmbedded}/${DATA.N} Targets`;
 
-// Sync dynamic labels to DATA.K
 document.getElementById("opt-rms-desc").textContent = `Highest Recon Error First (RMS@${DATA.K} ↓)`;
 const kSlider = document.getElementById("k-recon-slider");
 kSlider.max = DATA.K;
@@ -1072,7 +1075,6 @@ document.getElementById("k-recon-sub").textContent =
 document.getElementById("feat-intro").innerHTML =
   `Drag any feature to morph the Standard Model via ridge-regularized inverse PCA (top ${DATA.K} modes). Active moving walls glow <b>Red (expanding)</b> / <b>Blue (contracting)</b>. Check <b>Lock</b> to hold a feature fixed while changing others.`;
 
-// Build UI: Tab 1 (PC1..PC10 visible + PC11..K in collapsible drawer)
 const pcaBox = document.getElementById("pca-sliders");
 function makePcaRow(k) {
   const m = DATA.modes[k];
@@ -1096,7 +1098,6 @@ if (DATA.K > 10) {
   pcaBox.appendChild(det);
 }
 
-// Build UI: Tab 2 (Sortable Target Audit Queue)
 function rebuildTargetDropdown(preserveCurrent) {
   const tarSel = document.getElementById("target-select");
   const prevIdx = preserveCurrent && tarSel.value !== "" ? parseInt(tarSel.value, 10) : DATA.subjects.findIndex(s => s.id === "P020");
@@ -1140,7 +1141,6 @@ function stepTarget(delta) {
 
 rebuildTargetDropdown(false);
 
-// Build UI: Tab 3 (20 Anatomical Features)
 const featBox = document.getElementById("feat-sliders");
 DATA.features.forEach((ft, fi) => {
   const maxD = +(2.5 * ft.sd).toFixed(3);
@@ -1162,6 +1162,43 @@ DATA.features.forEach((ft, fi) => {
   featBox.appendChild(row);
 });
 
+function applyViewportOrder() {
+  const vpMorph = document.getElementById("vp-morph-wrap");
+  const vpTar   = document.getElementById("vp-target-wrap");
+  const btn     = document.getElementById("btn-swap-lr");
+  if (currentTab !== "target") {
+    vpMorph.style.order = "1";
+    vpMorph.style.borderLeft = "none";
+    vpTar.style.borderLeft = "none";
+    btn.style.display = "none";
+    return;
+  }
+  btn.style.display = "inline-block";
+  btn.textContent = swapViews ? "⇄ Swap L/R (Morphed | Actual)" : "⇄ Swap L/R (Actual | Morphed)";
+  if (!swapViews) {
+    // Audience default: Actual Target (Left) | Morphed Standard Model (Right)
+    vpTar.style.order = "1";
+    vpTar.style.borderLeft = "none";
+    vpMorph.style.order = "2";
+    vpMorph.style.borderLeft = "2px solid #cbd5e1";
+  } else {
+    // User preference: Morphed Standard Model (Left) | Actual Target (Right)
+    vpMorph.style.order = "1";
+    vpMorph.style.borderLeft = "none";
+    vpTar.style.order = "2";
+    vpTar.style.borderLeft = "2px solid #cbd5e1";
+  }
+}
+
+function toggleSwapViews() {
+  swapViews = !swapViews;
+  applyViewportOrder();
+  setTimeout(() => {
+    Plotly.Plots.resize("plot-morph");
+    if (currentTab === "target") Plotly.Plots.resize("plot-target");
+  }, 50);
+}
+
 function switchTab(tab) {
   currentTab = tab;
   document.querySelectorAll(".tab-btn").forEach((b, i) => b.classList.toggle("active", ["pca","target","feat"][i] === tab));
@@ -1171,9 +1208,11 @@ function switchTab(tab) {
   const vpTar = document.getElementById("vp-target-wrap");
   if (tab === "target") {
     vpTar.style.display = "block";
+    applyViewportOrder();
     snapToTarget();
   } else {
     vpTar.style.display = "none";
+    applyViewportOrder();
     activeTargetIdx = -1;
     if (tab === "feat" && document.getElementById("color-mode").value === "domain") {
       document.getElementById("color-mode").value = "signed";
@@ -1548,6 +1587,7 @@ function copyRecipe() {
   setTimeout(() => { t.style.display = "none"; }, 3500);
 }
 
+applyViewportOrder();
 renderMorphPlot();
 </script>
 </body>

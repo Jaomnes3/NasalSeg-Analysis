@@ -53,7 +53,7 @@ DISP_CACHE = os.path.join(PAPER_DIR, "_display_cache")
 NC_DIR     = os.path.join(OPT_DIR, "nasal_cycle_analysis")
 
 SIM_DIR    = os.path.join(OPT_DIR, "dual_factor_simulator")
-PREV_CACHE = os.path.join(SIM_DIR, "_subject_cache_v3")  # Reuses validated Option A fits if present
+PREV_CACHE = os.path.join(SIM_DIR, "_subject_cache_v3")
 SUBJ_CACHE = os.path.join(SIM_DIR, "_subject_cache_v4")  # Unified Option A + Option D cache
 CFD_DIR    = os.path.join(SIM_DIR, "full_res_cfd_exports")
 for _d in (SIM_DIR, SUBJ_CACHE, CFD_DIR):
@@ -69,14 +69,13 @@ CHOANA_EXCL_YNORM    = 0.94    # Exclude Pass-0 flat choanal backstop cap
 LUMEN_SEARCH_MM      = 2.5
 N_HYD_SLICES         = 25
 
-# Decoupled grid resolutions: 0.75 mm for hydraulic fitting, 1.20 mm gzip for browser
+# Decoupled grid resolutions: 0.75 mm for hydraulic fitting, 0.85 mm gzip for browser
 FIT_SDF_SP_MM        = 0.75
-FIT_WT_SP_MM         = 1.50
+FIT_WT_SP_MM          = 1.50
 
-# Display-only browser visual fidelity toggles (zero effect on 0.75 mm fits, scorecards, or 0.50 mm CFD exports)
-ENABLE_HYBRID_TPS_NEUTRAL = True     # Embeds exact 30-mode TPS cavities for 0.00 mm neutral & Ghost overlay (~+1.5 MB)
-ENABLE_HIGHRES_WEB_SDF    = True     # True: 0.85 mm SDF / ±3.5 mm clamp (~25 MB HTML, crisp live scrubbing)
-                                     # False: 1.20 mm SDF / ±6.0 mm clamp (~13 MB HTML, lightest file)
+# Display-only browser visual fidelity toggles
+ENABLE_HYBRID_TPS_NEUTRAL = True     # Embeds exact 30-mode TPS cavities for 0.00 mm neutral & Ghost overlay
+ENABLE_HIGHRES_WEB_SDF    = True     # True: 0.85 mm SDF / ±3.5 mm clamp | False: 1.20 mm SDF / ±6.0 mm clamp
 BROWSER_SDF_SP_MM         = 0.85 if ENABLE_HIGHRES_WEB_SDF else 1.20
 BROWSER_WT_SP_MM          = 1.70 if ENABLE_HIGHRES_WEB_SDF else 2.40
 BROWSER_SDF_CLAMP_MM      = 3.5  if ENABLE_HIGHRES_WEB_SDF else 6.0
@@ -94,13 +93,18 @@ W_DV                 = 2.40    # Cycle volume-loss fraction fidelity
 W_F1_RESP            = 1.55    # Option A Stage-A respiratory spatial F1
 W_F1_ROOF            = 1.05    # Option A Stage-B roof spatial F1
 W_F1_NMF             = 1.60    # Option D global occlusion F1
-W_F1_MODE            = 0.95    # Per-mode sqrt(V_occ)-weighted F1 (prevents dominant modes swamping minor notches)
+W_F1_MODE            = 0.95    # Per-mode sqrt(V_occ)-weighted F1
 W_OVER               = 2.20    # Strict guard against open-airway over-erosion (>1.5 mm from occlusion halo)
 W_L2                 = 0.004   # Gentle minimal-erosion tie-breaker
 
-REUSE_V3_OPTION_A    = False   # Fit both Option A & Option D under the identical upgraded automated objective
-FORCE_REBUILD_CACHE  = False   # Leave False when using REFIT_PARAMS_ONLY below
-REFIT_PARAMS_ONLY    = True    # True: preserves 0.85 mm web SDFs, Exact Neutral TPS & raw meshes; only refits fit_a & fit_d
+# Master Post-00 Rebuild Switch:
+# Keep True for your first run after rebuilding 00 (refreshes landmark signals, NMF, _subject_cache_v4 & NMF-3);
+# flip to False afterward to freeze 03.
+FORCE_REBUILD_ALL_FROM_00 = True
+FORCE_REBUILD_SIGNALS     = FORCE_REBUILD_ALL_FROM_00
+REUSE_V3_OPTION_A         = False
+FORCE_REBUILD_CACHE       = FORCE_REBUILD_ALL_FROM_00
+REFIT_PARAMS_ONLY         = False
 
 CFD_EXPORT_SP_MM     = 0.50
 EXPORT_DEMO_CFD_STLS = False   # Set True to export demo 0.5 mm CFD STLs on run
@@ -400,13 +404,13 @@ def warp_z_to_meshes(z_vec):
 
 # Extract (or load cached) per-subject homologous landmark occlusion & narrowing matrices
 sig_cache_npz = os.path.join(SIM_DIR, "landmark_per_subject_signals.npz")
-if os.path.exists(sig_cache_npz):
+if os.path.exists(sig_cache_npz) and not FORCE_REBUILD_SIGNALS:
     sd_npz = np.load(sig_cache_npz)
     lm_occ_mat = {"right": sd_npz["occ_right"], "left": sd_npz["occ_left"]}
     lm_dh_mat  = {"right": sd_npz["dh_right"],  "left": sd_npz["dh_left"]}
     print(f"  -> Loaded cached per-subject landmark matrices (N={N}).")
 else:
-    print("  -> Sampling per-subject homologous landmark occlusion & narrowing (cached once)...")
+    print("  -> Sampling per-subject homologous landmark occlusion & narrowing from updated 00 outputs...")
     lm_occ_mat = {d: np.zeros((N, ref_counts[d]), dtype=np.float32) for d in CAV_DOMS}
     lm_dh_mat  = {d: np.zeros((N, ref_counts[d]), dtype=np.float32) for d in CAV_DOMS}
     for i_s, s in enumerate(valid_subjs):
@@ -493,7 +497,6 @@ mc_l_mirr = mc_l.copy()
 mc_l_mirr[:, 0] = 2.0 * x_mid - mc_l[:, 0]
 mc_l_mirr += (np.mean(mc_r, axis=0) - np.mean(mc_l_mirr, axis=0))[None, :]
 
-# Smooth bilateral landmark transfer (Left -> Right for pooling; Right -> Left for basis transfer)
 d_l2r, i_l2r = cKDTree(mc_l_mirr).query(mc_r, k=4)
 w_l2r = np.exp(-0.5 * (d_l2r / 3.0) ** 2); w_l2r /= np.maximum(np.sum(w_l2r, axis=1, keepdims=True), 1e-12)
 sig_l_on_r = np.einsum("ij,nij->ni", w_l2r, sig_l[:, i_l2r])
@@ -501,7 +504,6 @@ sig_l_on_r = np.einsum("ij,nij->ni", w_l2r, sig_l[:, i_l2r])
 X_pool = np.maximum(0.0, np.vstack([sig_r, sig_l_on_r])).astype(np.float64)
 nmf_kw = dict(n_components=NMF_K, init="nndsvda", max_iter=3000, tol=1e-4, random_state=42)
 if "alpha_H" in inspect.signature(NMF.__init__).parameters:
-    # Non-zero alpha_W prevents unbounded (cW, H/c) scale drift while keeping H sparser than W
     nmf_kw.update(alpha_W=0.02, alpha_H=0.05, l1_ratio=0.35)
 nmf_model = NMF(**nmf_kw)
 W_pool = nmf_model.fit_transform(X_pool)
@@ -571,7 +573,6 @@ def project_landmark_weights_to_3d_grid(lm_pts, w_tuple, org_xyz, sp_mm, shape_z
     ]
 
 
-# %%
 # %%
 # =========================================================================
 # 4. AUTOMATED MORPHOLOGY + PHYSICS-GUARDED 0.75 MM FITTERS (OPT A & OPT D)
@@ -1023,10 +1024,10 @@ def fit_optionD_nmf(sr, sl, wD_r, wD_l, w_enc_r, w_enc_l, psi_02):
 
 
 # %%
+# %%
 # =========================================================================
 # 5. STREAMING 74-MODEL OPTION A vs. OPTION D ABLATION & 4-PANEL FIGURE
 # =========================================================================
-# Pre-decimate Genus-0 reference scaffolds ONCE (identical topology across all 74 models)
 _disp_scaffolds = {}
 for _d, _max_pts, _pct in (("right", 3400, 0.28), ("left", 3400, 0.28), ("pharynx", 1400, 0.22)):
     _ref_id = PREFERRED_REFS[_d]
@@ -1042,7 +1043,6 @@ for _d, _max_pts, _pct in (("right", 3400, 0.28), ("left", 3400, 0.28), ("pharyn
         float(TPS_SMOOTHING_BY_DOM[_d]), _c0, _c1
     )
 
-# Shared triangle connectivity for Hybrid TPS cavities (packed ONCE globally in HTML)
 _tps_cav_faces_pack = {}
 for _d in CAV_DOMS:
     _rv_d, _rf_d = _disp_scaffolds[_d][0], _disp_scaffolds[_d][1]
@@ -1068,7 +1068,6 @@ def pack_morphed_pharynx_30mode(z_vec):
 
 
 def pack_morphed_cav_verts_30mode(z_vec):
-    """Packs only quantized int16 vertices for Right/Left TPS cavities (faces stored once globally)."""
     out = {}
     for d in CAV_DOMS:
         v_d, _ = _warp_disp_domain_30mode(z_vec, d)
@@ -1087,7 +1086,6 @@ def pack_raw_ct_pharynx(subj_id):
 
 
 def build_browser_cavity_pack(v_d, f_d, lm_d, dom):
-    """Directly computes crisp browser SDF at BROWSER_SDF_SP_MM + Option A & D weight grids."""
     sdf_b, _, org_b, shp_b = mesh_to_signed_distance_field(v_d, f_d, BROWSER_SDF_SP_MM, pad_mm=4.2)
     n_wb   = np.ceil(np.array([shp_b[2], shp_b[1], shp_b[0]]) * (BROWSER_SDF_SP_MM / BROWSER_WT_SP_MM)).astype(int) + 1
     shp_wb = (int(n_wb[2]), int(n_wb[1]), int(n_wb[0]))
@@ -1129,13 +1127,6 @@ for idx_m, (mid, disp_lbl, z_vec) in enumerate(build_queue, start=1):
     if os.path.exists(v4_path) and not FORCE_REBUILD_CACHE:
         with open(v4_path, "r", encoding="utf-8") as fp:
             entry = json.load(fp)
-
-        # Display-only auto-upgrades (zero re-fitting of 0.75 mm Option A / Option D parameters!)
-        need_phx = not entry.get("pharynx_split_v2", False)
-        need_tps = ENABLE_HYBRID_TPS_NEUTRAL and (entry.get("tps_cav_nv") != _tps_cav_nv_sig)
-        cur_c0   = entry["cavities"]["right"]
-        need_sdf = (abs(float(cur_c0["sp"]) - BROWSER_SDF_SP_MM) > 1e-3 or
-                    abs(float(cur_c0["clamp"]) - BROWSER_SDF_CLAMP_MM) > 1e-3)
 
         need_phx   = not entry.get("pharynx_split_v2", False)
         need_tps   = ENABLE_HYBRID_TPS_NEUTRAL and (entry.get("tps_cav_nv") != _tps_cav_nv_sig)
@@ -1211,7 +1202,6 @@ for idx_m, (mid, disp_lbl, z_vec) in enumerate(build_queue, start=1):
             c0, c1 = dom_slices[d]
             lm_d = z_vec[c0:c1].reshape(-1, 3)
 
-            # Browser display pack (reuse v3 only if grid spacing & clamp match current toggle)
             reuse_v3_cav = (
                 v3_ent is not None and d in v3_ent.get("cavities", {})
                 and abs(float(v3_ent["cavities"][d]["sp"]) - BROWSER_SDF_SP_MM) < 1e-3
@@ -1227,7 +1217,6 @@ for idx_m, (mid, disp_lbl, z_vec) in enumerate(build_queue, start=1):
             else:
                 entry["cavities"][d] = build_browser_cavity_pack(v_d, f_d, lm_d, d)
 
-            # High-res 0.75 mm scientific fitting targets (always identical regardless of browser toggles)
             if is_real:
                 raw_p = find_raw_nrrd(mid, d)
                 rep_p = os.path.join(OPT_DIR, f"{mid}_{d}_repaired.nrrd")
@@ -1306,94 +1295,6 @@ for idx_m, (mid, disp_lbl, z_vec) in enumerate(build_queue, start=1):
     if idx_m % 5 == 0 or idx_m == len(build_queue):
         gc.collect()
         print(f"  [{idx_m:2d}/{len(build_queue)}] Ready through {mid} ({time.time() - t0_all:.1f}s elapsed)")
-
-# --- HEAD-TO-HEAD ABLATION SCORECARD ---
-df_ab = pd.DataFrame(ablation_rows)
-act   = df_ab[(df_ab["Occ_R_mm3"] + df_ab["Occ_L_mm3"]) >= 80.0]
-unil  = df_ab[df_ab["NC_State"].isin(["Right_Congested", "Left_Congested"])]
-r_ph_A = float(pearsonr(unil["A_Cos"], unil["Psi_NC"])[0]) if len(unil) > 5 else 0.0
-r_ph_D = float(pearsonr(unil["D_Cos"], unil["Psi_NC"])[0]) if len(unil) > 5 else 0.0
-hemi_A = 100.0 * float(np.mean(((unil["NC_State"] == "Right_Congested") & (unil["A_Theta"] < 90)) | ((unil["NC_State"] == "Left_Congested") & (unil["A_Theta"] > 90))))
-hemi_D = 100.0 * float(np.mean(((unil["NC_State"] == "Right_Congested") & (unil["D_Theta"] < 90)) | ((unil["NC_State"] == "Left_Congested") & (unil["D_Theta"] > 90))))
-
-
-def _fmt_p(v1, v2):
-    if not np.any(np.abs(v1 - v2) > 1e-9):
-        return "1.000"
-    p = float(wilcoxon(v1, v2)[1])
-    return f"{p:.2e}" if p < 0.001 else f"{p:.4f}"
-
-
-sc_rows = []
-for lbl, c2, cA, cD in [
-    ("Log Hydraulic Resistance Error", "T2_LogR",  "A_LogR",  "D_LogR"),
-    ("Coronal D_h Profile MAE [mm]",   "T2_Dh",    "A_Dh",    "D_Dh"),
-    ("Bilateral Airflow Split Error",  "T2_Split", "A_Split", "D_Split"),
-    ("Bilateral Volume Asym Error",    "T2_Asym",  "A_Asym",  "D_Asym"),
-    ("Mean Cavity Volume Error [cm³]", "T2_Vol",   "A_Vol",   "D_Vol"),
-    ("Global 3D Airway Dice",          "T2_Dice",  "A_Dice",  "D_Dice"),
-]:
-    m2, mA, mD = float(act[c2].mean()), float(act[cA].mean()), float(act[cD].mean())
-    sc_rows.append({
-        f"Metric (Active n={len(act)})": lbl, "Tier2_SSM30": round(m2, 4),
-        "OptA_Anat3": round(mA, 4), "A_vs_T2": f"{100*(mA-m2)/max(m2,1e-9):+.1f}%",
-        f"OptD_NMF{NMF_K}": round(mD, 4), "D_vs_T2": f"{100*(mD-m2)/max(m2,1e-9):+.1f}%",
-        "p(D_vs_T2)": _fmt_p(act[c2].values, act[cD].values),
-        "p(D_vs_A)":  _fmt_p(act[cA].values, act[cD].values),
-    })
-
-df_sc = pd.DataFrame(sc_rows)
-print("\n=== HEAD-TO-HEAD ABLATION: TIER 2 (SSM30) vs. OPTION A (ANAT) vs. OPTION D (NMF) ===")
-print(df_sc.to_string(index=False))
-print(f"\n  [Option A | 3 Anat] Recall={100*act['A_Recall'].mean():.1f}% (Indep {100*act['A_Indep_Rec'].mean():.1f}%) | Over={100*act['A_Over'].mean():.1f}% | Phase r={r_ph_A:+.3f} (Side={hemi_A:.1f}%) | RecipEff={100*act['A_RecipEff'].median():.1f}%")
-print(f"  [Option D | {NMF_K} NMF ] Recall={100*act['D_Recall'].mean():.1f}% (Indep {100*act['D_Indep_Rec'].mean():.1f}%) | Over={100*act['D_Over'].mean():.1f}% | Phase r={r_ph_D:+.3f} (Side={hemi_D:.1f}%) | RecipEff={100*act['D_RecipEff'].median():.1f}%")
-
-df_sc.to_csv(os.path.join(SIM_DIR, "ablation_optionA_vs_optionD_scorecard.csv"), index=False)
-df_ab.to_csv(os.path.join(SIM_DIR, "cohort_optionA_vs_optionD_parameters.csv"), index=False)
-
-# --- PUBLICATION 4-PANEL ABLATION FIGURE ---
-plt.rcParams.update({"font.size": 8.8, "axes.spines.top": False, "axes.spines.right": False})
-fig, axes = plt.subplots(1, 4, figsize=(18.0, 4.3), dpi=300)
-
-axes[0].scatter(unil["Psi_NC"], unil["A_Theta"], s=32, color="#64748b", alpha=0.55, label=f"Opt A (r={r_ph_A:+.2f})")
-axes[0].scatter(unil["Psi_NC"], unil["D_Theta"], s=40, color="#1d4ed8", alpha=0.88, marker="^", edgecolor="white", lw=0.4, label=f"Opt D (r={r_ph_D:+.2f})")
-axes[0].axhline(90, color="#334155", ls="--", lw=0.8, alpha=0.6); axes[0].axvline(0, color="#334155", ls="--", lw=0.8, alpha=0.6)
-axes[0].set_yticks([0, 45, 90, 135, 180])
-axes[0].set_xlabel("02 Laterality ($\\Psi_{\\mathrm{NC}}$)"); axes[0].set_ylabel("Fitted Phase $\\theta_{\\mathrm{fit}}$ [deg]")
-axes[0].set_title(f"(a) Phase Lock: A ({hemi_A:.0f}%) vs D ({hemi_D:.0f}%)"); axes[0].grid(alpha=0.25); axes[0].legend(frameon=False, fontsize=7.5)
-
-mx_r = max(float(act[["T2_LogR", "A_LogR", "D_LogR"]].values.max()) * 1.05, 0.25)
-axes[1].scatter(act["T2_LogR"], act["A_LogR"], s=26, color="#94a3b8", alpha=0.55, label="Opt A")
-axes[1].scatter(act["T2_LogR"], act["D_LogR"], c=act["I_NC"], cmap="inferno", s=40, edgecolor="black", lw=0.35, label="Opt D")
-axes[1].plot([0, mx_r], [0, mx_r], "k--", lw=1.0, alpha=0.7)
-axes[1].set_xlim(0, mx_r); axes[1].set_ylim(0, mx_r); axes[1].set_aspect("equal")
-axes[1].set_xlabel("Tier 2: SSM30 |ln(R/R_raw)|"); axes[1].set_ylabel("Tier 3: +Cycle |ln(R/R_raw)|")
-d_red = 100.0 * (act["D_LogR"].mean() - act["T2_LogR"].mean()) / max(act["T2_LogR"].mean(), 1e-6)
-axes[1].set_title(f"(b) Hydraulic Resistance (D: {d_red:+.1f}%)"); axes[1].grid(alpha=0.25); axes[1].legend(frameon=False, fontsize=7.5)
-
-axes[2].scatter(100 * act["A_Recall"], 100 * act["D_Recall"], c=act["I_NC"], cmap="inferno", s=40, edgecolor="black", lw=0.35)
-axes[2].plot([0, 100], [0, 100], "k--", lw=1.0, alpha=0.7)
-for sid_tag in ("P038", "P099", "P035", "P034"):
-    rr = act[act["Subject"] == sid_tag]
-    if not rr.empty:
-        axes[2].annotate(sid_tag, (100 * rr["A_Recall"].iloc[0], 100 * rr["D_Recall"].iloc[0]), textcoords="offset points", xytext=(4, 3), fontsize=7.5, fontweight="bold")
-axes[2].set_xlim(0, 100); axes[2].set_ylim(0, 100); axes[2].set_aspect("equal")
-axes[2].set_xlabel("Option A Recall (%)"); axes[2].set_ylabel(f"Option D (NMF-{NMF_K}) Recall (%)")
-axes[2].set_title(f"(c) Occlusion Recall (A={100*act['A_Recall'].mean():.1f}% vs D={100*act['D_Recall'].mean():.1f}%)"); axes[2].grid(alpha=0.25)
-
-nmf_cols = ["#a855f7", "#06b6d4", "#f97316", "#ef4444", "#16a34a", "#2563eb"]
-axes[3].scatter(yn_r, zn_r, s=6, color="#e2e8f0", alpha=0.7)
-for k in range(NMF_K):
-    mk = H_right_norm[k] >= 0.40
-    axes[3].scatter(yn_r[mk], zn_r[mk], s=14, color=nmf_cols[k % len(nmf_cols)], alpha=0.78, label=df_nmf_meta.loc[k, "Short_Label"])
-axes[3].set_xlabel("Normalized AP $\\tilde{y}$ (0=Nostril → 1=Choana)"); axes[3].set_ylabel("Normalized SI $\\tilde{z}$")
-axes[3].set_title("(d) Discovered NMF Footprints (w ≥ 0.4)"); axes[3].grid(alpha=0.25); axes[3].legend(frameon=False, fontsize=7.2, loc="lower right")
-
-fig.tight_layout()
-ab_fig_p = os.path.join(SIM_DIR, "fig_optionA_vs_optionD_ablation.png")
-fig.savefig(ab_fig_p, dpi=300, bbox_inches="tight")
-plt.show()
-print(f"\n  -> Saved 4-Panel Ablation Figure: {ab_fig_p}")
 
 # %%
 # +
@@ -1486,6 +1387,7 @@ if EXPORT_DEMO_CFD_STLS:
 # +
 
 # %%
+# %%
 # =========================================================================
 # 7. COMPILE SINGLE 74-MODEL OPTION A vs. OPTION D 3D TROUBLESHOOTER HTML
 # =========================================================================
@@ -1567,7 +1469,7 @@ SIM_HTML_TEMPLATE = r"""<!DOCTYPE html>
   #topbar { padding: 8px 14px; background: #fff; border-bottom: 1px solid #cbd5e1; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 12px; }
   #viewports { flex: 1; display: flex; min-height: 0; }
   .vp-wrap { flex: 1; position: relative; min-width: 0; height: 100%; }
-  #vp-raw-wrap { display: none; border-left: 2px solid #cbd5e1; }
+  #vp-raw-wrap { display: none; }
   .vp-title { position: absolute; top: 8px; left: 12px; z-index: 10; background: rgba(255,255,255,0.92); padding: 4px 10px; border-radius: 5px; font-size: 12px; font-weight: 700; border: 1px solid #cbd5e1; pointer-events: none; }
   #metrics-bar { background: #fff; border-top: 1px solid #cbd5e1; padding: 8px 14px; display: flex; flex-wrap: wrap; gap: 11px; align-items: center; font-size: 11.5px; }
   .pill { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 4px 9px; }
@@ -1672,9 +1574,10 @@ SIM_HTML_TEMPLATE = r"""<!DOCTYPE html>
     <label id="lbl-cmp" style="display:none; font-weight:700; color:#1d4ed8;">
       <input type="checkbox" id="chk-cmp" checked onchange="onCmp()" /> Side-by-Side Raw CT
     </label>
+    <button class="btn" id="btn-swap-lr" style="display:none; flex:0 0 auto;" onclick="toggleSwapViews()" title="Flip Left/Right viewport positions">⇄ Swap L/R (Actual | Sim)</button>
   </div>
   <div id="viewports">
-    <div class="vp-wrap"><div class="vp-title" id="sim-title">Loading...</div><div id="plot-sim" style="width:100%; height:100%;"></div></div>
+    <div class="vp-wrap" id="vp-sim-wrap"><div class="vp-title" id="sim-title">Loading...</div><div id="plot-sim" style="width:100%; height:100%;"></div></div>
     <div class="vp-wrap" id="vp-raw-wrap"><div class="vp-title" id="raw-title">Raw CT</div><div id="plot-raw" style="width:100%; height:100%;"></div></div>
   </div>
   <div id="metrics-bar">
@@ -1839,8 +1742,47 @@ function surfNet(F, D, org, sp, shp) {
 
 let meth = "nmf", actM = null, dCav = {}, gMesh = {}, dTps = {}, dPhx = null, dRaw = null;
 let queue = [], timer = null, syncing = false, sInit = false, rInit = false, tok = 0;
+let swapViews = false; // false = Actual Raw CT on Left (audience default); true = Simulated on Left
 const getLbls = () => meth === "anat" ? A_LBL : D_LBL;
 const getFit  = m  => meth === "anat" ? m.fit_a : m.fit_d;
+
+function applyViewportOrder() {
+  const vpSim = document.getElementById("vp-sim-wrap");
+  const vpRaw = document.getElementById("vp-raw-wrap");
+  const btn   = document.getElementById("btn-swap-lr");
+  const cmpOn = !!(actM && actM.is_real && document.getElementById("chk-cmp").checked);
+  if (!cmpOn) {
+    vpSim.style.order = "1";
+    vpSim.style.borderLeft = "none";
+    vpRaw.style.borderLeft = "none";
+    btn.style.display = "none";
+    return;
+  }
+  btn.style.display = "inline-block";
+  btn.textContent = swapViews ? "⇄ Swap L/R (Sim | Actual)" : "⇄ Swap L/R (Actual | Sim)";
+  if (!swapViews) {
+    // Audience default: Actual Raw CT (Left) | Simulated (Right)
+    vpRaw.style.order = "1";
+    vpRaw.style.borderLeft = "none";
+    vpSim.style.order = "2";
+    vpSim.style.borderLeft = "2px solid #cbd5e1";
+  } else {
+    // User preference: Simulated (Left) | Actual Raw CT (Right)
+    vpSim.style.order = "1";
+    vpSim.style.borderLeft = "none";
+    vpRaw.style.order = "2";
+    vpRaw.style.borderLeft = "2px solid #cbd5e1";
+  }
+}
+
+function toggleSwapViews() {
+  swapViews = !swapViews;
+  applyViewportOrder();
+  setTimeout(() => {
+    Plotly.Plots.resize("plot-sim");
+    if (document.getElementById("vp-raw-wrap").style.display !== "none") Plotly.Plots.resize("plot-raw");
+  }, 50);
+}
 
 function buildSliders() {
   const L = getLbls(), cb = document.getElementById("c-sliders"), ib = document.getElementById("i-sliders");
@@ -1962,7 +1904,7 @@ async function loadModel() {
   document.getElementById("lbl-cmp").style.display   = m.is_real ? "inline-flex" : "none";
   updateSummary();
   if (m.is_real && dRaw) { snapRecip(); onCmp(); }
-  else { document.getElementById("vp-raw-wrap").style.display = "none"; setStdDef(); }
+  else { document.getElementById("vp-raw-wrap").style.display = "none"; applyViewportOrder(); setStdDef(); }
   setTimeout(() => { Plotly.Plots.resize("plot-sim"); if (m.is_real) Plotly.Plots.resize("plot-raw"); }, 50);
 }
 function onDMode() {
@@ -2105,6 +2047,7 @@ function renderRaw() {
 function onCmp() {
   const show = actM && actM.is_real && document.getElementById("chk-cmp").checked;
   document.getElementById("vp-raw-wrap").style.display = show ? "block" : "none";
+  applyViewportOrder();
   if (show) renderRaw();
   setTimeout(() => { Plotly.Plots.resize("plot-sim"); if (show) Plotly.Plots.resize("plot-raw"); }, 50);
 }
@@ -2146,6 +2089,13 @@ print(f"    -> Web SDF: {BROWSER_SDF_SP_MM} mm (±{BROWSER_SDF_CLAMP_MM} mm) | H
 print(f"    -> {sim_html_path}")
 
 # +
+# %%
+# =========================================================================
+# 8. APPLES-TO-APPLES DOF CHECK: OPTION A (4 DOF) vs. NMF K=3 (4 DOF) vs. K=4 (5 DOF)
+#    (Leaves _subject_cache_v4/ and the 74-model HTML untouched)
+# =========================================================================
+NMF3_CACHE_JSON = os.path.join(SIM_DIR, "_nmf3_ablation_cache.json")
+FORCE_REBUILD_NMF3 = FORCE_REBUILD_ALL_FROM_00
 # %%
 # =========================================================================
 # 8. APPLES-TO-APPLES DOF CHECK: OPTION A (4 DOF) vs. NMF K=3 (4 DOF) vs. K=4 (5 DOF)

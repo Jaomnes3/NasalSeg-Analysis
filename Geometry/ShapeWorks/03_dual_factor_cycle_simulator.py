@@ -38,6 +38,7 @@ from sklearn.decomposition import NMF
 import shapeworks as sw
 
 # %%
+# %%
 # +
 # =========================================================================
 # 1. CONFIGURATION
@@ -71,18 +72,21 @@ N_HYD_SLICES         = 25
 
 # Decoupled grid resolutions: 0.75 mm for hydraulic fitting, 0.85 mm gzip for browser
 FIT_SDF_SP_MM        = 0.75
-FIT_WT_SP_MM          = 1.50
+FIT_WT_SP_MM         = 1.00    # Sharpened from 1.50 mm to preserve 1.8 mm wall localization
 
 # Display-only browser visual fidelity toggles
 ENABLE_HYBRID_TPS_NEUTRAL = True     # Embeds exact 30-mode TPS cavities for 0.00 mm neutral & Ghost overlay
 ENABLE_HIGHRES_WEB_SDF    = True     # True: 0.85 mm SDF / ±3.5 mm clamp | False: 1.20 mm SDF / ±6.0 mm clamp
 BROWSER_SDF_SP_MM         = 0.85 if ENABLE_HIGHRES_WEB_SDF else 1.20
-BROWSER_WT_SP_MM          = 1.70 if ENABLE_HIGHRES_WEB_SDF else 2.40
+BROWSER_WT_SP_MM          = 1.20 if ENABLE_HIGHRES_WEB_SDF else 1.70
 BROWSER_SDF_CLAMP_MM      = 3.5  if ENABLE_HIGHRES_WEB_SDF else 6.0
 RAW_MC_STEP_SIZE          = 3
 
-# Option D (Unsupervised Landmark NMF) configuration
+# Option D (Unsupervised Column-Balanced Landmark NMF) configuration
 NMF_K                = 4       # Number of data-driven spatial modes learned across 146 cavities
+NMF_BAL_GAMMA        = 0.70    # Unsupervised damped column-RMS balancing (prevents roof monopoly)
+WT_PROJ_KNN          = 3       # Tight nearest-wall lookup (prevents cross-turbinate bleed)
+WT_PROJ_SIGMA_MM     = 1.80    # Sharp surface localization (preserves intact dorsal arches)
 
 # Balanced Morphology + Log-Damped Physics Objective Weights (shared by Option A & Option D)
 SEED_LAM_FP          = 0.25
@@ -97,13 +101,13 @@ W_F1_MODE            = 0.95    # Per-mode sqrt(V_occ)-weighted F1
 W_OVER               = 2.20    # Strict guard against open-airway over-erosion (>1.5 mm from occlusion halo)
 W_L2                 = 0.004   # Gentle minimal-erosion tie-breaker
 
-# Master Post-00 Rebuild Switch:
-# Keep True for your first run after rebuilding 00 (refreshes landmark signals, NMF, _subject_cache_v4 & NMF-3);
-# flip to False afterward to freeze 03.
-FORCE_REBUILD_ALL_FROM_00 = True
-FORCE_REBUILD_SIGNALS     = FORCE_REBUILD_ALL_FROM_00
+# Rebuild Switches:
+# Keeps fresh landmark_per_subject_signals.npz while rebuilding _subject_cache_v4 & NMF-3
+# with the balanced NMF basis and sharp 1.8 mm projection; flip FORCE_REBUILD_CACHE to False afterward.
+FORCE_REBUILD_ALL_FROM_00 = False
+FORCE_REBUILD_SIGNALS     = False
 REUSE_V3_OPTION_A         = False
-FORCE_REBUILD_CACHE       = FORCE_REBUILD_ALL_FROM_00
+FORCE_REBUILD_CACHE       = True
 REFIT_PARAMS_ONLY         = False
 
 CFD_EXPORT_SP_MM     = 0.50
@@ -338,9 +342,10 @@ def write_vtk_and_stl(dom_vf_dict, out_vtk, out_stl=None):
 
 
 # %%
+# %%
 # +
 # =========================================================================
-# 3. 30-MODE SSM + OPTION A (ANAT PRIORS) & OPTION D (UNSUPERVISED NMF)
+# 3. 30-MODE SSM + OPTION A (ANAT PRIORS) & OPTION D (COLUMN-BALANCED NMF)
 # =========================================================================
 r_files = sorted(glob.glob(os.path.join(P_DIR, "P*_right*world.particles"))) or \
           sorted(glob.glob(os.path.join(P_DIR, "P*_right*local.particles")))
@@ -380,8 +385,8 @@ scores_mm = X_cent @ Vt.T
 K_recon = min(N_PCA_MODES, rank)
 
 print("=========================================================================")
-print(f" 03 UNIFIED SIMULATOR: OPTION A (ANAT 3) vs. OPTION D (NMF K={NMF_K})   ")
-print(f" Cohort N={N} | Fit Grid={FIT_SDF_SP_MM} mm | Web Grid={BROWSER_SDF_SP_MM} mm")
+print(f" 03 UNIFIED SIMULATOR: OPTION A (ANAT 3) vs. OPTION D (BAL-NMF K={NMF_K})")
+print(f" Cohort N={N} | Fit={FIT_SDF_SP_MM}/{FIT_WT_SP_MM} mm | Web={BROWSER_SDF_SP_MM}/{BROWSER_WT_SP_MM} mm | Proj σ={WT_PROJ_SIGMA_MM} mm")
 print("=========================================================================")
 
 ref_scaffolds = {}
@@ -486,9 +491,9 @@ for d in CAV_DOMS:
         z_mean[c0:c1].reshape(-1, 3), lm_occ_freq[d], lm_dh_mean[d], d
     )
 
-# --- OPTION D: UNSUPERVISED MIRROR-POOLED LANDMARK NMF (146 CAVITIES, ZERO ANATOMY RULES) ---
-sig_r = np.clip(lm_dh_mat["right"] / 2.0, 0.0, 2.0) + 0.85 * lm_occ_mat["right"]
-sig_l = np.clip(lm_dh_mat["left"]  / 2.0, 0.0, 2.0) + 0.85 * lm_occ_mat["left"]
+# --- OPTION D: UNSUPERVISED COLUMN-BALANCED MIRROR-POOLED NMF (146 CAVITIES, ZERO ANATOMY RULES) ---
+sig_r = np.clip(lm_dh_mat["right"] / 2.0, 0.0, 1.0) + 1.00 * lm_occ_mat["right"]
+sig_l = np.clip(lm_dh_mat["left"]  / 2.0, 0.0, 1.0) + 1.00 * lm_occ_mat["left"]
 
 mc_r = z_mean[dom_slices["right"][0]:dom_slices["right"][1]].reshape(-1, 3)
 mc_l = z_mean[dom_slices["left"][0]:dom_slices["left"][1]].reshape(-1, 3)
@@ -502,14 +507,46 @@ w_l2r = np.exp(-0.5 * (d_l2r / 3.0) ** 2); w_l2r /= np.maximum(np.sum(w_l2r, axi
 sig_l_on_r = np.einsum("ij,nij->ni", w_l2r, sig_l[:, i_l2r])
 
 X_pool = np.maximum(0.0, np.vstack([sig_r, sig_l_on_r])).astype(np.float64)
-nmf_kw = dict(n_components=NMF_K, init="nndsvda", max_iter=3000, tol=1e-4, random_state=42)
-if "alpha_H" in inspect.signature(NMF.__init__).parameters:
-    nmf_kw.update(alpha_W=0.02, alpha_H=0.05, l1_ratio=0.35)
-nmf_model = NMF(**nmf_kw)
-W_pool = nmf_model.fit_transform(X_pool)
-H_raw  = nmf_model.components_
-print(f"  -> NMF converged in {nmf_model.n_iter_} / {nmf_kw['max_iter']} iters "
-      f"(Frobenius err = {nmf_model.reconstruction_err_:.3f})")
+
+# Unsupervised damped column-RMS balancing (prevents dense superior-roof columns from consuming 3/4 modes)
+_col_rms   = np.sqrt(np.mean(X_pool ** 2, axis=0))
+_nz_rms    = _col_rms[_col_rms > 1e-4]
+_col_floor = float(np.percentile(_nz_rms, 40)) if len(_nz_rms) else 1e-3
+_col_scale = 1.0 / np.power(np.maximum(_col_rms, _col_floor), float(NMF_BAL_GAMMA))
+X_bal      = X_pool * _col_scale[None, :]
+X_bal     *= float(np.linalg.norm(X_pool, "fro") / max(np.linalg.norm(X_bal, "fro"), 1e-9))
+
+
+def fit_guarded_nmf(X_mat, n_comp, min_energy_frac=0.03):
+    """
+    Fits non-degenerate mirror-pooled NMF using dimension-safe regularization.
+    Automatically relaxes alpha_W/alpha_H if any component drops below min_energy_frac.
+    """
+    has_ah = "alpha_H" in inspect.signature(NMF.__init__).parameters
+    schedules = [
+        (0.0005, 0.0020, 0.15),
+        (0.0001, 0.0005, 0.10),
+        (0.0000, 0.0000, 0.00),
+    ]
+    best_out = None
+    for aW, aH, l1r in schedules:
+        kw = dict(n_components=int(n_comp), init="nndsvda", max_iter=4000, tol=1e-4, random_state=42)
+        if has_ah:
+            kw.update(alpha_W=aW, alpha_H=aH, l1_ratio=l1r)
+        mdl = NMF(**kw)
+        W_p = mdl.fit_transform(X_mat)
+        H_p = mdl.components_
+        en = np.array([float(np.sum(W_p[:, k] ** 2) * np.sum(H_p[k] ** 2)) for k in range(int(n_comp))])
+        frac = en / max(float(np.sum(en)), 1e-12)
+        best_out = (mdl, W_p, H_p, en, (aW, aH, l1r))
+        if float(np.min(frac)) >= float(min_energy_frac):
+            break
+    return best_out
+
+
+nmf_model, W_pool, H_raw, energies_raw, used_reg = fit_guarded_nmf(X_bal, NMF_K, min_energy_frac=0.03)
+print(f"  -> Balanced NMF (K={NMF_K}, γ={NMF_BAL_GAMMA}) converged in {nmf_model.n_iter_} iters "
+      f"(Frobenius err = {nmf_model.reconstruction_err_:.3f} | reg aW={used_reg[0]}, aH={used_reg[1]}, l1={used_reg[2]})")
 
 y0_r, y1_r = float(np.percentile(mc_r[:, 1], 1)), float(np.percentile(mc_r[:, 1], 99))
 z0_r, z1_r = float(np.percentile(mc_r[:, 2], 1)), float(np.percentile(mc_r[:, 2], 99))
@@ -531,7 +568,8 @@ e_tot = max(float(np.sum(energies)), 1e-9)
 nmf_meta_rows = []
 for k in range(NMF_K):
     hk = H_raw[k]
-    hr_n = np.clip(hk / max(float(np.percentile(hk, 98)), 1e-6), 0.0, 1.0).astype(np.float32)
+    h_scale = max(float(np.percentile(hk, 98)), 0.25 * float(np.max(hk)), 1e-6)
+    hr_n = np.clip(hk / h_scale, 0.0, 1.0).astype(np.float32)
     hl_n = np.clip(np.sum(w_r2l * hr_n[i_r2l], axis=1), 0.0, 1.0).astype(np.float32)
     H_right_norm[k], H_left_norm[k] = hr_n, hl_n
     my = float(np.sum(hr_n * yn_r) / max(np.sum(hr_n), 1e-9))
@@ -547,8 +585,9 @@ for k in range(NMF_K):
 
 df_nmf_meta = pd.DataFrame(nmf_meta_rows)
 df_nmf_meta.to_csv(os.path.join(SIM_DIR, "nmf_basis_characterization.csv"), index=False)
-print("\n=== OPTION D: UNSUPERVISED LEARNED NMF SPATIAL BASIS (146 CAVITIES, ZERO ANATOMY RULES) ===")
+print("\n=== OPTION D: COLUMN-BALANCED UNSUPERVISED NMF SPATIAL BASIS (146 CAVITIES, ZERO ANATOMY RULES) ===")
 print(df_nmf_meta.to_string(index=False))
+assert all(r["Energy_Share_Pct"] >= 2.0 for r in nmf_meta_rows), "NMF component collapse detected!"
 
 optD_lm_weights = {
     "right": tuple(H_right_norm[k] for k in range(NMF_K)),
@@ -556,7 +595,8 @@ optD_lm_weights = {
 }
 
 
-def project_landmark_weights_to_3d_grid(lm_pts, w_tuple, org_xyz, sp_mm, shape_zyx, k_nn=6, sigma_mm=4.0):
+def project_landmark_weights_to_3d_grid(lm_pts, w_tuple, org_xyz, sp_mm, shape_zyx,
+                                        k_nn=WT_PROJ_KNN, sigma_mm=WT_PROJ_SIGMA_MM):
     nz, ny, nx = shape_zyx
     zz, yy, xx = np.meshgrid(
         org_xyz[2] + np.arange(nz) * sp_mm,
@@ -1297,6 +1337,7 @@ for idx_m, (mid, disp_lbl, z_vec) in enumerate(build_queue, start=1):
         print(f"  [{idx_m:2d}/{len(build_queue)}] Ready through {mid} ({time.time() - t0_all:.1f}s elapsed)")
 
 # %%
+# %%
 # +
 # =========================================================================
 # 6. FULL-RESOLUTION (0.5 MM) WATERTIGHT CFD STL EXPORTER (OPTION A OR D)
@@ -1332,6 +1373,7 @@ def export_dual_factor_cfd_stl(tag_name, method="nmf", pc_weights_sd=None, subje
     out_vf = {"pharynx": vf_base["pharynx"]}
     params_map = {"right": right_params, "left": left_params}
     basis_src  = optA_lm_weights if method == "anat" else optD_lm_weights
+    wt_sp      = float(FIT_WT_SP_MM)
 
     for d in CAV_DOMS:
         amps = params_map[d]
@@ -1343,14 +1385,14 @@ def export_dual_factor_cfd_stl(tag_name, method="nmf", pc_weights_sd=None, subje
         lm_d = z_vec[c0:c1].reshape(-1, 3)
 
         sdf_f, _, org_f, shp_f = mesh_to_signed_distance_field(v_d, f_d, sp_mm, pad_mm=4.0)
-        n_c   = np.ceil(np.array([shp_f[2], shp_f[1], shp_f[0]]) * (sp_mm / 2.0)).astype(int) + 1
+        n_c   = np.ceil(np.array([shp_f[2], shp_f[1], shp_f[0]]) * (sp_mm / wt_sp)).astype(int) + 1
         shp_c = (int(n_c[2]), int(n_c[1]), int(n_c[0]))
-        w_cs  = project_landmark_weights_to_3d_grid(lm_d, basis_src[d], org_f, 2.0, shp_c)
+        w_cs  = project_landmark_weights_to_3d_grid(lm_d, basis_src[d], org_f, wt_sp, shp_c)
 
         eff = sdf_f.copy()
         for wk_c, ak in zip(w_cs, amps):
             if ak > 1e-4:
-                eff -= float(ak) * resample_field_trilinear(wk_c, org_f, 2.0, org_f, sp_mm, shp_f, cval=0.0)
+                eff -= float(ak) * resample_field_trilinear(wk_c, org_f, wt_sp, org_f, sp_mm, shp_f, cval=0.0)
 
         sdf_cyc = ndimage.gaussian_filter(eff, sigma=0.45)
         sdf_cyc[0, :, :] = -3.0; sdf_cyc[-1, :, :] = -3.0
@@ -1383,8 +1425,6 @@ def export_dual_factor_cfd_stl(tag_name, method="nmf", pc_weights_sd=None, subje
 
 if EXPORT_DEMO_CFD_STLS:
     export_dual_factor_cfd_stl("StdModel_NMF_Phase000", method="nmf", theta_deg=0, recip_amps=(1.0,) * NMF_K)
-
-# +
 
 # %%
 # %%
@@ -2090,33 +2130,45 @@ print(f"    -> {sim_html_path}")
 
 # +
 # %%
-# =========================================================================
-# 8. APPLES-TO-APPLES DOF CHECK: OPTION A (4 DOF) vs. NMF K=3 (4 DOF) vs. K=4 (5 DOF)
-#    (Leaves _subject_cache_v4/ and the 74-model HTML untouched)
-# =========================================================================
-NMF3_CACHE_JSON = os.path.join(SIM_DIR, "_nmf3_ablation_cache.json")
-FORCE_REBUILD_NMF3 = FORCE_REBUILD_ALL_FROM_00
 # %%
 # =========================================================================
-# 8. APPLES-TO-APPLES DOF CHECK: OPTION A (4 DOF) vs. NMF K=3 (4 DOF) vs. K=4 (5 DOF)
+# 8. APPLES-TO-APPLES DOF CHECK: OPTION A (4 DOF) vs. BAL-NMF K=3 (4 DOF) vs. K=4 (5 DOF)
 #    (Leaves _subject_cache_v4/ and the 74-model HTML untouched)
 # =========================================================================
-NMF3_CACHE_JSON = os.path.join(SIM_DIR, "_nmf3_ablation_cache.json")
-FORCE_REBUILD_NMF3 = True
+NMF3_CACHE_JSON    = os.path.join(SIM_DIR, "_nmf3_ablation_cache.json")
+FORCE_REBUILD_NMF3 = bool(FORCE_REBUILD_ALL_FROM_00 or FORCE_REBUILD_CACHE)
 
 print("\n=========================================================================")
-print(" 03 SECTION 8: APPLES-TO-APPLES DOF CHECK (OPT A 4-DOF vs NMF K=3 4-DOF) ")
+print(" 03 SECTION 8: APPLES-TO-APPLES DOF CHECK (OPT A 4-DOF vs BAL-NMF K=3)  ")
 print("=========================================================================")
 
-# 1. Fit strictly bounded K=3 NMF on the identical 146-cavity mirror-pooled matrix X_pool
-nmf3_kw = dict(n_components=3, init="nndsvda", max_iter=3000, tol=1e-4, random_state=42)
-if "alpha_H" in inspect.signature(NMF.__init__).parameters:
-    nmf3_kw.update(alpha_W=0.02, alpha_H=0.05, l1_ratio=0.35)
-nmf3_model = NMF(**nmf3_kw)
-W3_pool = nmf3_model.fit_transform(X_pool)
-H3_raw  = nmf3_model.components_
-print(f"  -> NMF (K=3) converged in {nmf3_model.n_iter_} / {nmf3_kw['max_iter']} iters "
-      f"(Frobenius err = {nmf3_model.reconstruction_err_:.3f})")
+
+def _fmt_p(a, b):
+    """Paired two-sided Wilcoxon signed-rank p-value formatter."""
+    diff = np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)
+    if np.all(np.abs(diff) < 1e-12):
+        return "1.000"
+    try:
+        p = float(wilcoxon(diff, zero_method="wilcox", alternative="two-sided")[1])
+    except Exception:
+        return "n/a"
+    if np.isnan(p):
+        return "n/a"
+    if p < 1e-4:
+        return "<0.0001***"
+    if p < 1e-3:
+        return f"{p:.4f}***"
+    if p < 1e-2:
+        return f"{p:.4f}**"
+    if p < 0.05:
+        return f"{p:.4f}*"
+    return f"{p:.3f}"
+
+
+# 1. Fit non-degenerate K=3 NMF on the identical column-balanced 146-cavity matrix X_bal
+nmf3_model, W3_pool, H3_raw, _, reg3 = fit_guarded_nmf(X_bal, 3, min_energy_frac=0.03)
+print(f"  -> Balanced NMF (K=3, γ={NMF_BAL_GAMMA}) converged in {nmf3_model.n_iter_} iters "
+      f"(Frobenius err = {nmf3_model.reconstruction_err_:.3f} | reg aW={reg3[0]}, aH={reg3[1]}, l1={reg3[2]})")
 
 ord3 = np.argsort([float(np.sum(H3_raw[k] * yn_r) / max(np.sum(H3_raw[k]), 1e-9)) for k in range(3)])
 H3_raw, W3_pool = H3_raw[ord3], W3_pool[:, ord3]
@@ -2130,7 +2182,8 @@ en3_tot = max(float(np.sum(en3)), 1e-9)
 nmf3_meta = []
 for k in range(3):
     hk = H3_raw[k]
-    hr_n = np.clip(hk / max(float(np.percentile(hk, 98)), 1e-6), 0.0, 1.0).astype(np.float32)
+    h_scale = max(float(np.percentile(hk, 98)), 0.25 * float(np.max(hk)), 1e-6)
+    hr_n = np.clip(hk / h_scale, 0.0, 1.0).astype(np.float32)
     hl_n = np.clip(np.sum(w_r2l * hr_n[i_r2l], axis=1), 0.0, 1.0).astype(np.float32)
     H3_right_norm[k], H3_left_norm[k] = hr_n, hl_n
     my = float(np.sum(hr_n * yn_r) / max(np.sum(hr_n), 1e-9))
@@ -2146,16 +2199,25 @@ for k in range(3):
 
 df_nmf3_meta = pd.DataFrame(nmf3_meta)
 df_nmf3_meta.to_csv(os.path.join(SIM_DIR, "nmf3_basis_characterization.csv"), index=False)
-print("\n=== LEARNED NMF (K=3) SPATIAL BASIS (EXACT 4-DOF MATCH TO OPTION A) ===")
+print("\n=== COLUMN-BALANCED NMF (K=3) SPATIAL BASIS (EXACT 4-DOF MATCH TO OPTION A) ===")
 print(df_nmf3_meta.to_string(index=False))
+assert all(r["Energy_Share_Pct"] >= 2.0 for r in nmf3_meta), "NMF (K=3) component collapse detected!"
 
 optD3_lm_weights = {
     "right": tuple(H3_right_norm[k] for k in range(3)),
     "left":  tuple(H3_left_norm[k]  for k in range(3)),
 }
 
-# 2. Load Option A & Option D (K=4) reference table
-df_ref = df_ab.copy() if "df_ab" in globals() else pd.read_csv(os.path.join(SIM_DIR, "cohort_optionA_vs_optionD_parameters.csv"))
+# 2. Load fresh Option A & Option D (K=4) reference table (prefers live Section 5 ablation_rows)
+ab_csv = os.path.join(SIM_DIR, "cohort_optionA_vs_optionD_parameters.csv")
+if "ablation_rows" in globals() and len(ablation_rows) > 0:
+    df_ab = pd.DataFrame(ablation_rows)
+    df_ab.to_csv(ab_csv, index=False)
+    df_ref = df_ab.copy()
+elif "df_ab" in globals() and not df_ab.empty:
+    df_ref = df_ab.copy()
+else:
+    df_ref = pd.read_csv(ab_csv)
 psi_lookup = dict(zip(df_ref["Subject"], df_ref["Psi_NC"]))
 
 # 3. Fit K=3 NMF across all 73 subjects on the exact same 0.75 mm SDF grid (cached)
@@ -2166,7 +2228,7 @@ if os.path.exists(NMF3_CACHE_JSON) and not FORCE_REBUILD_NMF3:
 else:
     nmf3_fits = {}
     t0_k3 = time.time()
-    print(f"\n--- FITTING NMF (K=3, 4 DOF) ON 0.75 MM GRID ACROSS N={N} SUBJECTS ---")
+    print(f"\n--- FITTING BALANCED NMF (K=3, 4 DOF) ON 0.75 MM GRID ACROSS N={N} SUBJECTS ---")
     for idx_s, sid in enumerate(valid_subjs, start=1):
         i_s = subj_to_idx[sid]
         z_30 = z_mean + scores_mm[i_s, :K_recon] @ Vt[:K_recon]
@@ -2215,7 +2277,7 @@ for sid in df_ref["Subject"]:
         "D3_Asym": m3["Asym_Err_T3"], "D3_Vol": m3["Vol_Err_T3"], "D3_Dice": m3["Dice_T3"],
     })
 
-df_all = df_ref.merge(pd.DataFrame(k3_rows), on="Subject", how="inner")
+df_all   = df_ref.merge(pd.DataFrame(k3_rows), on="Subject", how="inner")
 act_all  = df_all[(df_all["Occ_R_mm3"] + df_all["Occ_L_mm3"]) >= 80.0]
 unil_all = df_all[df_all["NC_State"].isin(["Right_Congested", "Left_Congested"])]
 
@@ -2237,8 +2299,8 @@ for lbl, c2, cA, cD3, cD4, is_pct in [
     ("Raw Occlusion Recall [%]",      None,       "A_Recall", "D3_Recall", "D_Recall", True),
     ("Open-Airway Over-Erode [%]",    None,       "A_Over",   "D3_Over",   "D_Over",   True),
 ]:
-    sc = 100.0 if is_pct else 1.0
-    m2  = round(float(act_all[c2].mean()) * sc, 4) if c2 is not None else "—"
+    sc  = 100.0 if is_pct else 1.0
+    m2 = round(float(act_all[c2].mean()) * sc, 4) if c2 is not None else "N/A"
     mA  = round(float(act_all[cA].mean())  * sc, 1 if is_pct else 4)
     mD3 = round(float(act_all[cD3].mean()) * sc, 1 if is_pct else 4)
     mD4 = round(float(act_all[cD4].mean()) * sc, 1 if is_pct else 4)
@@ -2254,7 +2316,7 @@ for lbl, c2, cA, cD3, cD4, is_pct in [
 
 df_dof = pd.DataFrame(dof_rows)
 dof_csv = os.path.join(SIM_DIR, "ablation_apples_to_apples_dof.csv")
-df_dof.to_csv(dof_csv, index=False)
+df_dof.to_csv(dof_csv, index=False, encoding="utf-8-sig")
 
 print("\n=== MASTER APPLES-TO-APPLES ABLATION TABLE (EQUAL 4-DOF vs. 5-DOF) ===")
 print(df_dof.to_string(index=False))

@@ -1,3 +1,4 @@
+# %%
 # +
 # =========================================================================
 # 04_SEMINAR_EXPLAINER_VISUALS.PY (100% READ-ONLY — DOES NOT MODIFY 00~03)
@@ -619,8 +620,8 @@ if BUILD_STAGE_2:
 
     # Select representative anatomical locations automatically from Right/Left/Pharynx mean clouds
     mr_r = MEAN_RAW["right"]
-    yn_r = (mr_r[:, 1] - mr_r[:, 1].min()) / max(mr_r[:, 1].ptp(), 1e-6)
-    zn_r = (mr_r[:, 2] - mr_r[:, 2].min()) / max(mr_r[:, 2].ptp(), 1e-6)
+    yn_r = (mr_r[:, 1] - np.min(mr_r[:, 1])) / max(float(np.ptp(mr_r[:, 1])), 1e-6)
+    zn_r = (mr_r[:, 2] - np.min(mr_r[:, 2])) / max(float(np.ptp(mr_r[:, 2])), 1e-6)
     idx_mid  = int(np.argmin((yn_r - 0.50) ** 2 + (zn_r - 0.50) ** 2))
     idx_ant  = int(np.argmin((yn_r - 0.14) ** 2 + (zn_r - 0.25) ** 2))
     idx_roof = int(np.argmin((yn_r - 0.55) ** 2 + (zn_r - 0.90) ** 2))
@@ -1170,10 +1171,10 @@ if BUILD_STAGE_5:
       <div class="vp" id="vp5-2d" style="flex:0.85;padding:6px;"></div>
     """
     s5_math = r"""
-      <div><span class="lib-tag">scikit-learn NMF (NNDSVDA + CD)</span><span class="lib-tag">Custom Implicit SDF Erosion</span></div>
-      <p>Mirror-pooling all 146 cavity collapse maps ($\mathbf{X}_{\text{pool}} \in \mathbb{R}_{\ge 0}^{146 \times 1{,}008}$) and applying bounded elastic-net NMF ($\alpha_W=0.02, \alpha_H=0.05$) discovers 4 localized spatial zones in 13 iterations with zero anatomical rules:</p>
-      $$\min_{\mathbf{W},\mathbf{H}\ge 0}\;\frac{1}{2}\sum_{s=1}^{2N}\sum_{p=1}^{M'_R}\!\left(X^{\text{pool}}_{s,p} - \sum_{k=1}^{K} W_{s,k} H_{k,p}\right)^2 + \alpha_W\mathcal{R}_\rho(\mathbf{W}) + \alpha_H\mathcal{R}_\rho(\mathbf{H})$$
-      <p>Projecting $\mathbf{H}$ onto the 3D SDF grid ($\mathcal{W}_{d,k,\mathbf{i}}$) and subtracting phase-modulated erosion smoothly creates watertight perforations wherever $\phi^{\text{sm}}$ drops below zero:</p>
+      <div><span class="lib-tag">scikit-learn NMF (NNDSVDA + CD)</span><span class="lib-tag">Custom Balanced NMF &amp; Implicit SDF</span></div>
+      <p>Mirror-pooling all 146 cavity collapse maps ($\mathbf{X}_{\text{pool}} \in \mathbb{R}_{\ge 0}^{146 \times 1{,}008}$) with unsupervised damped column-RMS balancing ($\gamma = 0.70$) and guarded elastic-net NMF discovers 4 balanced spatial zones with zero anatomical rules:</p>
+      $$\tilde{X}^{\text{bal}}_{s,p} = \frac{X^{\text{pool}}_{s,p}}{\max(\text{RMS}_p, \tau)^{\gamma}}, \qquad \min_{\mathbf{W},\mathbf{H}\ge 0}\;\frac{1}{2}\sum_{s=1}^{2N}\sum_{p=1}^{M'_R}\!\left(\tilde{X}^{\text{bal}}_{s,p} - \sum_{k=1}^{K} W_{s,k} H_{k,p}\right)^2 + \alpha_W\mathcal{R}_\rho(\mathbf{W}) + \alpha_H\mathcal{R}_\rho(\mathbf{H})$$
+      <p>Sharp 3-NN Gaussian projection ($\sigma = 1.80\text{ mm}$) maps $\mathbf{H}$ onto the 3D SDF grid ($\mathcal{W}_{d,k,\mathbf{i}}$), where phase-modulated subtraction opens watertight perforations wherever $\phi^{\text{sm}}$ drops below zero:</p>
       $$\phi^{\text{sm}}_{d,\mathbf{i}}(\theta,\mathbf{a}) = \mathcal{S}_6\!\left(\phi^{(0)}_{d,\mathbf{i}} - \sum_{k=1}^{K} a_k\,\frac{1\pm\cos\theta}{2}\,\mathcal{W}_{d,k,\mathbf{i}}\right), \qquad \hat{M}_{d,\mathbf{i}} = \mathbb{I}\!\left[\phi^{\text{sm}}_{d,\mathbf{i}} > 0\right]$$
     """
     s5_js = r"""
